@@ -56,6 +56,7 @@ use crate::senses::SenseOutputs;
 use crate::settings::{GrowthAtSpawn, SimSettings};
 
 mod checkpoint;
+mod corpse_sleep;
 mod mouth;
 mod params;
 mod physics_bridge;
@@ -65,6 +66,7 @@ mod store;
 mod tests;
 mod tick;
 
+pub use corpse_sleep::CorpseSleepStats;
 use mouth::*;
 pub use params::*;
 use physics_bridge::*;

@@ -450,10 +450,68 @@ fn overlap_app(seed: u64, bibites: usize, overlap: bool, tick_secs: f64, min_fps
     app
 }
 
+/// SPEC-036 (model clock, no window): frames of `1/60 s` at speed 2 with one frame of `stall` seconds in the middle. Returns the time panel's
+/// ticks-per-second reading after every frame, the ticks the stalled frame ran, and the steady ticks per second the speed asks for.
+fn tps_readings_around_a_stall(overlap: bool, stall: f32, at: usize) -> (Vec<f32>, u64, f32) {
+    let mut app = overlap_app(9_036, 8, overlap, 0.0005, 0);
+    app.set_target_speed(2.0);
+    let target = 2.0 / app.world.settings.fixed_dt();
+    let mut readings = Vec::new();
+    let mut stalled_ticks = 0;
+    for frame in 0..420 {
+        let dt = if frame == at { stall } else { 1.0 / 60.0 };
+        let before = app.sim_ticks;
+        app.advance(dt);
+        app.begin_frame();
+        app.dispatch_overlapped_ticks();
+        app.join_overlapped_ticks();
+        if frame == at || frame == at + 1 {
+            stalled_ticks = stalled_ticks.max(app.sim_ticks - before);
+        }
+        readings.push(app.time_keeper.tps());
+    }
+    (readings, stalled_ticks, target)
+}
+
+/// SPEC-036 stage 1 modelled the mechanism (a frame that stalls `0.2 s` left `0.2 * engine / fixed_dt` ticks that were paid in ONE frame, and the time panel's
+/// 0.5 s window that closed in between read up to 20 tps over the target); SPEC-044 stage 1 bounds it: a stalled frame owes a couple of frames' worth of ticks
+/// (the time of the stall is lost, as in the game) and every tick is counted when it ran. A steady run never read over and still does not; no window reads
+/// more than a tick over, on the loop and on the ticks beside the drawing.
+#[test]
+fn a_stalled_frame_leaves_no_burst_that_a_time_panel_window_reads_above_the_target() {
+    for overlap in [false, true] {
+        let (steady, _, target) = tps_readings_around_a_stall(overlap, 1.0 / 60.0, 240);
+        let steady_peak = steady[60..].iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            steady_peak <= target + 1.0,
+            "overlap {overlap}: a steady run read {steady_peak} of {target}"
+        );
+        let mut worst = 0.0_f32;
+        let mut burst = 0;
+        for at in 230..262 {
+            let (readings, ticks, target) = tps_readings_around_a_stall(overlap, 0.2, at);
+            worst = worst.max(readings[at..].iter().copied().fold(0.0_f32, f32::max) - target);
+            burst = burst.max(ticks);
+        }
+        assert!(
+            burst <= 6,
+            "overlap {overlap}: the stalled frame ran {burst} ticks"
+        );
+        // One tick in a window of half a second is 2 tps.
+        assert!(
+            worst <= 2.0,
+            "overlap {overlap}: the worst window read {worst} tps over the target"
+        );
+    }
+}
+
 #[test]
 fn ticks_run_beside_the_drawing_are_the_ticks_the_loop_would_have_run() {
     let mut plain = overlap_app(9_010, 40, false, 0.010, 0);
+    // The model frames are the ordinary ones: they owe all of their time (SPEC-044 bounds only the frames far above the usual).
+    plain.frame_pace.adopt(0.05);
     let mut beside = overlap_app(9_010, 40, true, 0.010, 0);
+    beside.frame_pace.adopt(0.05);
     plain.set_target_speed(3.0);
     beside.set_target_speed(3.0);
     let mut handed = 0;
@@ -523,6 +581,8 @@ fn the_ticks_beside_the_drawing_get_the_frames_room_less_what_came_before_them()
     use std::time::{Duration, Instant};
     // A tick costs 20 ms; the minimum of 15 frames a second gives a frame 66.7 ms.
     let mut app = overlap_app(9_012, 40, true, 0.020, 15);
+    // The model frames are the ordinary ones: they owe all of their time (SPEC-044 bounds only the frames far above the usual).
+    app.frame_pace.adopt(0.25);
     app.set_target_speed(100.0);
     app.advance(0.25);
     assert!(!app.ticks_deferred, "no cost to go by yet");
@@ -852,4 +912,273 @@ fn screenshot_path() -> PathBuf {
         .join("..")
         .join("target")
         .join("viewer-screenshot.png")
+}
+
+/// SPEC-035: below 1x the window runs one tick of `1 / sim_tps` per tick unless the game's slow motion is chosen.
+#[test]
+fn slow_motion_below_one_x_is_constant_by_default_and_the_world_runs_at_the_engine_speed() {
+    let mut app = App::new(synthetic(9_020, 24), Vec2::new(1280.0, 800.0), None);
+    app.prefs.min_fps = 0;
+    let sim_tps = app.world.settings.sim_tps as f32;
+    app.set_target_speed(0.5);
+    for _ in 0..180 {
+        app.advance(1.0 / 60.0);
+        assert!(app.world.steps_last_tick() <= 1);
+    }
+    assert_eq!(app.world.slow_motion(), SlowMotionMode::Constant);
+    assert_eq!(app.world.speed(), 0.5, "the world runs at the engine speed");
+    let keeper = &app.time_keeper;
+    assert!(
+        (keeper.tps() - 0.5 * sim_tps).abs() < 2.0,
+        "tps {} of {}",
+        keeper.tps(),
+        0.5 * sim_tps
+    );
+    assert!(
+        (keeper.sim_seconds_per_second() - 0.5).abs() < 0.05,
+        "sim/real {}",
+        keeper.sim_seconds_per_second()
+    );
+}
+
+/// SPEC-035 D4: in the game's slow motion a tick of the window is the game's steps, and the time panel counts steps as `TimeKeeper.FixedUpdate`
+/// counts `FixedUpdate`s: at 0.5x the game shows the ticks per second of 1x and half a simulated second per real second.
+#[test]
+fn vanilla_slow_motion_runs_the_games_steps_and_the_time_panel_counts_them() {
+    let mut app = App::new(synthetic(9_021, 24), Vec2::new(1280.0, 800.0), None);
+    app.prefs.min_fps = 0;
+    app.slow_motion = SlowMotionMode::Vanilla;
+    let sim_tps = app.world.settings.sim_tps as f32;
+    app.set_target_speed(0.5);
+    for _ in 0..180 {
+        app.advance(1.0 / 60.0);
+    }
+    assert_eq!(app.world.slow_motion(), SlowMotionMode::Vanilla);
+    assert_eq!(app.world.steps_last_tick(), 2);
+    let keeper = &app.time_keeper;
+    assert!(
+        (keeper.tps() - sim_tps).abs() < 2.5,
+        "tps {} of {sim_tps}",
+        keeper.tps()
+    );
+    assert!(
+        (keeper.sim_seconds_per_second() - 0.5).abs() < 0.05,
+        "sim/real {}",
+        keeper.sim_seconds_per_second()
+    );
+    // At 1x a tick is one step again.
+    app.set_target_speed(1.0);
+    for _ in 0..30 {
+        app.advance(1.0 / 60.0);
+    }
+    assert_eq!(app.world.steps_last_tick(), 1);
+}
+
+#[test]
+fn vanilla_slow_motion_ticks_beside_the_drawing_are_the_loops_ticks() {
+    let mut plain = overlap_app(9_022, 40, false, 0.002, 0);
+    let mut beside = overlap_app(9_022, 40, true, 0.002, 0);
+    for app in [&mut plain, &mut beside] {
+        app.slow_motion = SlowMotionMode::Vanilla;
+        app.set_target_speed(0.3);
+    }
+    for frame in 0..90 {
+        plain.advance(0.05);
+        beside.advance(0.05);
+        beside.begin_frame();
+        beside.dispatch_overlapped_ticks();
+        beside.join_overlapped_ticks();
+        assert_eq!(beside.sim_ticks, plain.sim_ticks, "frame {frame}");
+    }
+    assert!(beside.sim_ticks > 20, "{} ticks", beside.sim_ticks);
+    assert_eq!(beside.world.slow_motion(), SlowMotionMode::Vanilla);
+    assert_eq!(
+        state_fingerprint(&beside.world),
+        state_fingerprint(&plain.world)
+    );
+    assert!((beside.time_keeper.tps() - plain.time_keeper.tps()).abs() < 1e-3);
+    // At 0.3x the steps run at the rate of 1x: the panel counts them, not the ticks.
+    let sim_tps = beside.world.settings.sim_tps as f32;
+    assert!(
+        (beside.time_keeper.tps() - sim_tps).abs() < 3.0,
+        "tps {} of {sim_tps}",
+        beside.time_keeper.tps()
+    );
+}
+
+/// One frame of a model machine whose UI (an open panel, a selected or followed bibite, a menu over the world) costs `ui` seconds before the frame's ticks are
+/// handed over, as the window does it: the UI is built from the world first, then the ticks run beside the drawing.
+fn model_window_frame_with_ui(app: &mut App, frame_dt: f64, beside: f64, ui: f64) -> f64 {
+    app.model_beside_secs = Some(beside);
+    app.advance(frame_dt as f32);
+    app.begin_frame();
+    app.frame_started =
+        std::time::Instant::now().checked_sub(std::time::Duration::from_secs_f64(ui));
+    app.note_ui_time(ui);
+    app.dispatch_overlapped_ticks();
+    app.join_overlapped_ticks();
+    ui + beside.max(app.last_tick_secs)
+}
+
+fn model_window_speed_with_ui(app: &mut App, frames: usize, beside: f64, ui: f64) -> f64 {
+    let (mut dt, mut time) = (0.01_f64, 0.0_f64);
+    let (mut ticks_then, mut time_then) = (0_u64, 0.0_f64);
+    for frame in 0..frames {
+        if frame == frames / 2 {
+            (ticks_then, time_then) = (app.sim_ticks, time);
+        }
+        dt = model_window_frame_with_ui(app, dt, beside, ui);
+        time += dt;
+    }
+    let fixed = f64::from(app.world.settings.fixed_dt());
+    (app.sim_ticks - ticks_then) as f64 * fixed / (time - time_then)
+}
+
+/// SPEC-040 etapa 4, the user's report: the ticks per second fell when a panel opened (settings animator, simulation settings, the bibite's panel) or the camera
+/// followed a bibite. Those cost the UI milliseconds every frame, and the minimum-FPS rule slowed the simulation for frames the ticks did not make slow (and the
+/// ticks' room lost the UI's time). With the UI's time left out, a costly UI takes nothing off the time scale.
+#[test]
+fn an_open_panel_does_not_slow_the_simulation_down() {
+    // 4 ms a tick and 3x asked for: 0.36 s of ticks in every second, well within reach.
+    let mut plain = overlap_app(9_040, 40, true, 0.004, 15);
+    plain.set_target_speed(3.0);
+    let without = model_window_speed_with_ui(&mut plain, 1_200, 0.01, 0.0);
+    for ui in [0.005_f64, 0.03, 0.06] {
+        let mut app = overlap_app(9_040, 40, true, 0.004, 15);
+        app.set_target_speed(3.0);
+        let with = model_window_speed_with_ui(&mut app, 1_200, 0.01, ui);
+        assert!(
+            with > 0.9 * without,
+            "UI {} ms a frame: the simulation ran at x{with:.2} against x{without:.2} with nothing open",
+            ui * 1000.0
+        );
+        assert_eq!(
+            app.engine_speed(),
+            3.0,
+            "UI {} ms a frame: the time scale was lowered",
+            ui * 1000.0
+        );
+    }
+}
+
+/// SPEC-042 etapa 4, the user's report: with some 70 bibites the speed read x50 to x80, fell now and then to x10 or x20 and climbed back slowly. The ticks fill
+/// their room every frame (a high time speed), so the frames wait for them; a frame held up by something else (a stall of the machine, the autosave: `stall`
+/// seconds before the ticks are handed over, every `every` frames) dragged a half second's frame rate under the minimum, and the minimum-FPS rule cut the time
+/// scale in proportion although the ticks of a frame fit in a frame of the minimum. Returns the lowest time scale of the second half.
+fn lowest_speed_with_stalls(stall: f64, every: usize) -> f32 {
+    let mut app = overlap_app(9_042, 70, true, 0.004, 15);
+    app.set_target_speed(20.0);
+    let (frames, beside) = (1_200, 0.01);
+    let mut dt = 0.01_f64;
+    let mut lowest = f32::MAX;
+    for frame in 0..frames {
+        let hold = if frame % every == every - 1 {
+            stall
+        } else {
+            0.0
+        };
+        app.model_beside_secs = Some(beside);
+        app.advance(dt as f32);
+        app.begin_frame();
+        app.frame_started =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs_f64(hold));
+        app.dispatch_overlapped_ticks();
+        app.join_overlapped_ticks();
+        dt = hold + beside.max(app.last_tick_secs);
+        if frame >= frames / 2 {
+            lowest = lowest.min(app.engine_speed());
+        }
+    }
+    lowest
+}
+
+#[test]
+fn a_stalled_frame_does_not_cut_the_time_scale_when_the_ticks_fit() {
+    for (stall, every) in [(0.25_f64, 20_usize), (0.5, 40), (0.1, 5)] {
+        let lowest = lowest_speed_with_stalls(stall, every);
+        assert_eq!(
+            lowest,
+            20.0,
+            "a stall of {} ms every {every} frames cut the time scale to x{lowest:.2}",
+            stall * 1000.0
+        );
+    }
+}
+
+/// SPEC-041 etapa 2, the user's report: corpses counted in the save panel's "Number of Bibites". `SaveGamePanel.OpenPanel` shows `BibiteTracker.bibites.Count +
+/// eggs.Count`, and `BibiteBody.Die` takes the bibite out of the tracker while its corpse stays in the world.
+#[test]
+fn the_save_panel_does_not_count_corpses_as_bibites() {
+    let mut app = App::new(synthetic(9_041, 12), Vec2::new(800.0, 600.0), None);
+    let ids: Vec<_> = app.world.bibites.iter().map(|(id, _)| id).take(4).collect();
+    for id in ids {
+        assert!(app.world.kill_bibite(id));
+    }
+    app.world.step_death_resolution();
+    let corpses = app
+        .world
+        .bibites
+        .iter()
+        .filter(|(_, record)| record.body.dead)
+        .count();
+    assert_eq!(corpses, 4, "the killed bibites stay as corpses");
+    let live = app.world.bibites.len() - corpses;
+    let panel = crate::save_panel::SavePanel::open(&app);
+    assert_eq!(panel.bibites, live + app.world.eggs.len());
+}
+
+/// SPEC-044 etapa 1 (a): a frame whose drawing stalled (here 0.5 s beside the ticks) does not teach the pacing that the display is slow: the room of the batches
+/// that follow stays what the ordinary frames made it.
+#[test]
+fn a_stalled_frame_does_not_widen_the_room_of_the_batches_after_it() {
+    let mut app = overlap_app(9_044, 40, true, 0.004, 15);
+    app.frame_pace.adopt(0.016);
+    app.set_target_speed(3.0);
+    let frame = |app: &mut App, beside: f64| {
+        app.model_beside_secs = Some(beside);
+        app.advance(0.016);
+        app.begin_frame();
+        app.dispatch_overlapped_ticks();
+        app.join_overlapped_ticks();
+    };
+    for _ in 0..80 {
+        frame(&mut app, 0.008);
+    }
+    let learned = app.overlap_hidden;
+    assert!((learned - 0.008).abs() < 1e-3, "learned {learned}");
+    frame(&mut app, 0.5);
+    assert_eq!(app.overlap_hidden, learned, "a stall taught the display");
+    // A display that really is slow is learned all the same.
+    for _ in 0..8 {
+        frame(&mut app, 0.2);
+    }
+    assert!(app.overlap_hidden > 0.1, "{}", app.overlap_hidden);
+}
+
+/// SPEC-044 etapa 1 (c): the ticks of a batch are counted over the time they ran, so a window that closes in the middle of the batch takes only
+/// the ticks that ran before it.
+#[test]
+fn the_ticks_of_a_batch_are_counted_when_they_ran() {
+    use crate::time_keeper::{TimeKeeper, UPDATE_INTERVAL};
+    let mut keeper = TimeKeeper::new(0.0);
+    // A window of ticks, one per 50 ms, up to the half second.
+    keeper.fixed_tick(0.0, 0.02);
+    for i in 1..10 {
+        keeper.fixed_tick(f64::from(i) * 0.05, 0.02);
+    }
+    assert_eq!(keeper.tps(), 0.0, "the window is still open");
+    // A batch of 10 ticks that ran during the next 0.5 s, handed in at once: the window that closes at 0.5 s reads the ticks that ran before
+    // it, not the whole batch.
+    keeper.fixed_ticks_spread(0.45, 0.95, 10, 0.02);
+    let read = keeper.tps();
+    assert!(
+        read > 0.0 && read <= 12.0 / UPDATE_INTERVAL as f32,
+        "{read}"
+    );
+    // A tick is never counted earlier than the last one was.
+    let mut keeper = TimeKeeper::new(0.0);
+    keeper.fixed_tick(0.0, 0.02);
+    keeper.fixed_tick(1.0, 0.02);
+    keeper.fixed_tick(0.5, 0.02);
+    assert!(keeper.tps().is_finite());
 }

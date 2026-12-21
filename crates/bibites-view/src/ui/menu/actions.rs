@@ -59,6 +59,7 @@ impl MenuState {
                 matches!(
                     action,
                     crate::ui::UiAction::ZoneNameEdit(_)
+                        | crate::ui::UiAction::BibiteTagEdit(_)
                         | crate::ui::UiAction::DynEditValue(_)
                         | crate::ui::UiAction::ValueEditInside
                 )
@@ -332,6 +333,27 @@ impl MenuState {
         let (min, max) = (min as f32, max as f32);
         let value = min * (max / min).powf(fraction.clamp(0.0, 1.0));
         self.tps_values[index] = (value.round() as i32).clamp(min as i32, max as i32);
+    }
+
+    /// The folder "Open Saves Folder" shows (`SaveController.SavePath`): the first data folder's `Savefiles` the Load list reads, else the folder the
+    /// list falls back to (`--saves-dir`, the test saves). `None` when there is none.
+    pub(crate) fn saves_folder(&self) -> Option<PathBuf> {
+        self.data_roots
+            .iter()
+            .map(|root| root.join("Savefiles"))
+            .find(|path| path.is_dir())
+            .or_else(|| Some(self.saves_dir.clone()).filter(|path| path.is_dir()))
+    }
+
+    /// Opens `folder` in the file manager, or says why not in the status line (SPEC-043 D2).
+    fn open_folder(&mut self, folder: Option<PathBuf>, missing: &str) {
+        self.status = match folder {
+            Some(folder) => match crate::app::open_folder_in_os(&folder) {
+                Ok(opened) => format!("Opened {}", opened.display()),
+                Err(message) => message,
+            },
+            None => missing.to_owned(),
+        };
     }
 
     /// Re-reads the save folders (`Savefiles`, plus `Autosaves` when included).
@@ -1048,8 +1070,9 @@ impl MenuState {
                 match self.settings_tab {
                     0 => 1035.0 + self.sub_open_height(),
                     1 => 1415.0,
-                    // The Calibration page fits its view.
-                    3 => 920.0,
+                    // The Calibration and Simulation pages fit their view.
+                    crate::settings_pages::CALIBRATION_TAB
+                    | crate::settings_pages::SIMULATION_TAB => 920.0,
                     _ => 1384.8,
                 },
                 920.0,
@@ -1749,21 +1772,14 @@ impl MenuState {
                 self.user_settings.set_tps_defaults(self.tps_values);
                 MenuAction::None
             }
+            // `ScenarioSelectorPanel.OpenSaveFolder`: the first data folder that has scenarios (the list reads them all).
             MenuCommand::OpenFolder => {
                 let folder = self
                     .data_roots
-                    .first()
+                    .iter()
                     .map(|root| root.join("Scenarios"))
-                    .filter(|path| path.is_dir());
-                match folder {
-                    Some(folder) => {
-                        #[cfg(not(test))]
-                        crate::app::open_folder_in_os(&folder);
-                        #[cfg(test)]
-                        let _ = folder;
-                    }
-                    None => self.status = "Scenarios folder not found".to_owned(),
-                }
+                    .find(|path| path.is_dir());
+                self.open_folder(folder, "Scenarios folder not found");
                 MenuAction::None
             }
             MenuCommand::SelectSave(row) => {
@@ -1855,15 +1871,7 @@ impl MenuState {
                     .as_ref()
                     .map(|root| root.join("Bibites"))
                     .filter(|path| path.is_dir());
-                match folder {
-                    Some(folder) => {
-                        #[cfg(not(test))]
-                        crate::app::open_folder_in_os(&folder);
-                        #[cfg(test)]
-                        let _ = folder;
-                    }
-                    None => self.status = "Bibites folder not found".to_owned(),
-                }
+                self.open_folder(folder, "Bibites folder not found");
                 MenuAction::None
             }
             // `DeleteSelectedAction`: the file-deletion warning asks first, unless it was
@@ -1996,7 +2004,7 @@ impl MenuState {
                 MenuAction::None
             }
             MenuCommand::SettingsTab(tab) => {
-                self.settings_tab = tab.min(3);
+                self.settings_tab = tab.min(crate::settings_pages::SIMULATION_TAB);
                 self.scrolls[scroll_index(MenuView::Settings)] = 0.0;
                 MenuAction::None
             }
@@ -2018,6 +2026,7 @@ impl MenuState {
             | MenuCommand::EditorSave
             | MenuCommand::EditorAnswer(_)
             | MenuCommand::EditorFocus(_)
+            | MenuCommand::EditorRefreshPreview
             | MenuCommand::EditorAdd(_)
             | MenuCommand::EditorChallenge(_)
             | MenuCommand::EditorDelete(..)
@@ -2037,10 +2046,9 @@ impl MenuState {
                 .to_owned();
                 MenuAction::None
             }
-            MenuCommand::ImportFiles => {
-                self.status =
-                    "Drop a .zip, .bb8 or .bb8template file onto the window to import it."
-                        .to_owned();
+            MenuCommand::OpenSavesFolder => {
+                let folder = self.saves_folder();
+                self.open_folder(folder, "Saves folder not found");
                 MenuAction::None
             }
         }

@@ -382,6 +382,10 @@ pub(super) fn menu_hit_action(menu: &crate::menu::MenuState, node: &Node) -> Opt
                     "Calibration Button" => {
                         MenuCommand::SettingsTab(crate::settings_pages::CALIBRATION_TAB)
                     }
+                    // The Simulation page (SPEC-035).
+                    "Simulation Button" => {
+                        MenuCommand::SettingsTab(crate::settings_pages::SIMULATION_TAB)
+                    }
                     "CalibrationRun" => MenuCommand::CalibrationRun,
                     "Reset Warnings" => MenuCommand::ResetWarnings,
                     _ => return None,
@@ -404,7 +408,8 @@ pub(super) fn menu_hit_action(menu: &crate::menu::MenuState, node: &Node) -> Opt
             } else if name == "Background" && path.ends_with("/SettingToggle/Toggle/Background") {
                 MenuCommand::ToggleAutosaves
             } else if name == "Button" && path.contains("/SettingToggle/") {
-                MenuCommand::ImportFiles
+                // `LoadGamePanel.OpenSaveFolder` (the button beside "Include autosaves").
+                MenuCommand::OpenSavesFolder
             } else {
                 return None;
             };
@@ -751,6 +756,7 @@ impl RuntimeUi {
                 crate::settings_pages::CALIBRATION_TAB => {
                     crate::settings_pages::CALIBRATION_SESSION
                 }
+                crate::settings_pages::SIMULATION_TAB => crate::settings_pages::SIMULATION_SESSION,
                 _ => "main_menu_settings_graphics",
             },
             MenuView::Main | MenuView::Loading | MenuView::ScenarioEditor => return None,
@@ -1248,7 +1254,7 @@ pub(super) fn emit_editor_zone_preview(
     square: [f32; 4],
     scale: f32,
 ) {
-    // The preview square (reference px): `ZonePreview` under `Preview Holder`, where the canvas puts it (`EditorReflow::preview_square`).
+    // The zones' square (reference px): `ZonePreview/BackGround/Zones`, where the canvas puts it (`EditorReflow::zones_square`).
     emit_zone_preview(frame, shapes, base, square, scale);
 }
 

@@ -107,10 +107,14 @@ struct Shared {
     engine: AtomicU32,
     /// Ticks the worker has run since it started.
     ticks: AtomicU64,
+    /// The steps (`FixedUpdate`s) of those ticks: more than the ticks in the game's slow motion (SPEC-035).
+    steps: AtomicU64,
     /// What to draw.
     request: Mutex<Option<SceneRequest>>,
     /// The newest snapshot.
     latest: Mutex<Option<Arc<Snapshot>>>,
+    /// SPEC-046 D5 (debugging): the worker never builds a snapshot (`RUSTIBITES_DEBUG_NO_PUBLISH=1`).
+    no_publish: AtomicBool,
 }
 
 enum Command {
@@ -168,8 +172,10 @@ impl SimThread {
             stop: AtomicBool::new(false),
             engine: AtomicU32::new(1.0_f32.to_bits()),
             ticks: AtomicU64::new(0),
+            steps: AtomicU64::new(0),
             request: Mutex::new(None),
             latest: Mutex::new(None),
+            no_publish: AtomicBool::new(debug_no_publish()),
         });
         let worker_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
@@ -264,6 +270,11 @@ impl SimThread {
         *lock(&self.shared.request) = Some(request);
     }
 
+    /// SPEC-046 D5 (and tests): whether the worker skips building snapshots, to tell what publishing costs the ticks.
+    pub fn set_no_publish(&self, on: bool) {
+        self.shared.no_publish.store(on, Ordering::Relaxed);
+    }
+
     /// Tests: the worker publishes nothing until it is asked to draw again.
     #[cfg(test)]
     fn clear_request(&self) {
@@ -292,6 +303,12 @@ impl SimThread {
     pub fn ticks(&self) -> u64 {
         self.shared.ticks.load(Ordering::Relaxed)
     }
+
+    /// The steps of those ticks (SPEC-035: the time panel counts steps).
+    #[must_use]
+    pub fn steps(&self) -> u64 {
+        self.shared.steps.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for SimThread {
@@ -317,6 +334,8 @@ fn worker(
     assets_root: Option<PathBuf>,
 ) {
     let assets = assets_root.and_then(|root| GameAssets::load(&root).ok());
+    pin_worker_if_asked();
+    let _ = bibites_sysprobe::prefer_fast_cores();
     let _ = events.send(Event::Ready);
     while let Ok(command) = commands.recv() {
         match command {
@@ -333,6 +352,28 @@ fn worker(
     }
 }
 
+/// `RUSTIBITES_DEBUG_PIN_CPU=N` (SPEC-046 D5, debugging): the worker pins itself to logical CPU `N`, to tell whether where the OS
+/// puts the ticking thread explains a slow run. Says on stderr what happened.
+fn pin_worker_if_asked() {
+    let Some(cpu) = std::env::var("RUSTIBITES_DEBUG_PIN_CPU")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    else {
+        return;
+    };
+    let done = bibites_sysprobe::pin_current_thread(cpu);
+    eprintln!(
+        "sim-thread: debug pin to cpu {cpu} {}",
+        if done { "done" } else { "refused" }
+    );
+}
+
+/// `RUSTIBITES_DEBUG_NO_PUBLISH=1` (SPEC-046 D5, debugging): the worker ticks and never builds a snapshot, to tell what the
+/// publishing costs the ticks. The window then has nothing new to draw.
+fn debug_no_publish() -> bool {
+    std::env::var("RUSTIBITES_DEBUG_NO_PUBLISH").is_ok_and(|value| value != "0")
+}
+
 /// Ticks `world` at the requested speed until the window asks for it back, publishing snapshots as it goes.
 fn run(world: &mut World, shared: &Shared, assets: Option<&GameAssets>) {
     let fixed = f64::from(world.settings.fixed_dt());
@@ -340,6 +381,7 @@ fn run(world: &mut World, shared: &Shared, assets: Option<&GameAssets>) {
     let mut hud = HudInfo::collect(world);
     let mut seq = 0_u64;
     let mut accumulator = 0.0_f64;
+    let mut pace = crate::pacing::FramePace::default();
     let mut last = Instant::now();
     let mut next_hud = last + HUD_PERIOD;
     // Publishing: when the last snapshot was made, of what (the tick and the request), what it cost, and the time slept since.
@@ -349,17 +391,35 @@ fn run(world: &mut World, shared: &Shared, assets: Option<&GameAssets>) {
     let mut spare = Duration::ZERO;
     while !shared.stop.load(Ordering::Acquire) {
         let now = Instant::now();
-        let dt = now.duration_since(last).as_secs_f64().min(0.25);
+        // A stalled loop owes a couple of its usual iterations, not all of its time (SPEC-044, the same rule as the window's).
+        let dt = pace.debt_secs(now.duration_since(last).as_secs_f64());
         last = now;
-        let engine = f64::from(f32::from_bits(shared.engine.load(Ordering::Relaxed)));
+        let engine_f32 = f32::from_bits(shared.engine.load(Ordering::Relaxed));
+        let engine = f64::from(engine_f32);
         accumulator += dt * engine;
+        // `Time.timeScale` follows the engine speed: in the game's slow motion it sets the steps' length (SPEC-035 D4). The mode came
+        // with the world.
+        if engine_f32 > 0.0 {
+            let _ = world.set_speed(engine_f32.clamp(
+                bibites_core::world::MIN_SPEED,
+                bibites_core::world::MAX_SPEED,
+            ));
+        }
         // The ticks that are owed, one after the other. The window asking for the world ends the burst after the tick in
         // progress; a burst that runs out of time while it is still behind drops the rest: a world whose ticks take longer
         // than the time they are owed runs as fast as it can, and does not owe what it cannot run.
         let mut ticked = false;
+        // SPEC-046: the burst is timed for the frame log only when it is on.
+        let probe_started = super::tick_probe::enabled().then(Instant::now);
+        let ticks_before = shared.ticks.load(Ordering::Relaxed);
         while accumulator >= fixed {
+            // Only the first tick of a burst may start a probe of the pool tuner (SPEC-044).
+            world.hold_pool_probes(ticked);
             world.tick();
             accumulator -= fixed;
+            shared
+                .steps
+                .fetch_add(u64::from(world.steps_last_tick()), Ordering::Relaxed);
             shared.ticks.fetch_add(1, Ordering::Relaxed);
             ticked = true;
             if shared.stop.load(Ordering::Acquire) {
@@ -372,6 +432,11 @@ fn run(world: &mut World, shared: &Shared, assets: Option<&GameAssets>) {
                 break;
             }
         }
+        if let Some(started) = probe_started {
+            let ran = shared.ticks.load(Ordering::Relaxed) - ticks_before;
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            super::tick_probe::note(world, ran, nanos);
+        }
         let now = Instant::now();
         if now >= next_hud {
             hud = HudInfo::collect(world);
@@ -380,7 +445,7 @@ fn run(world: &mut World, shared: &Shared, assets: Option<&GameAssets>) {
         // A snapshot is made when something changed (a tick ran, or the window asked for something else) and it is paid for:
         // by the time the worker has slept, or, for a world that leaves it no time to sleep, by the seventh of its time.
         let since_publish = now.duration_since(last_publish);
-        if since_publish >= PUBLISH_PERIOD {
+        if since_publish >= PUBLISH_PERIOD && !shared.no_publish.load(Ordering::Relaxed) {
             let request = *lock(&shared.request);
             let ticks = shared.ticks.load(Ordering::Relaxed);
             if let Some(request) = request
@@ -887,6 +952,26 @@ mod tests {
             snapshots >= 12,
             "{snapshots} snapshots in 0.6 s of a cheap world that ticks 300 times a second"
         );
+    }
+
+    #[test]
+    fn a_worker_told_not_to_publish_ticks_and_builds_no_snapshot() {
+        let mut sim = ready_thread();
+        let world = starter(9_111);
+        sim.set_request(request_for(window_camera(&world)));
+        sim.set_no_publish(true);
+        sim.set_engine(10.0);
+        sim.run(Box::new(world));
+        wait_for("ticks", || sim.ticks() >= 20);
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(sim.latest().is_none(), "no snapshot was built");
+        let world = sim.reclaim();
+
+        // The same worker publishes again as soon as it is allowed to.
+        sim.set_no_publish(false);
+        sim.run(world);
+        wait_for("a snapshot", || sim.latest().is_some());
+        let _ = sim.reclaim();
     }
 
     #[test]

@@ -2409,6 +2409,94 @@ mod tests {
         );
     }
 
+    /// SPEC-044 D1: holding the pool tuner's probes only moves them to other ticks; what the world computes does not change.
+    #[test]
+    fn holding_pool_probes_leaves_the_world_bit_identical() {
+        use crate::brain::Brain;
+        use crate::genome::{Genome, GenomeMeta};
+        use crate::settings::{BibiteSpawn as SettingsSpawn, SpawnType};
+
+        fn fresh() -> World {
+            let mut world =
+                World::new(default_settings(), scenario_with_zone_group(), 77).expect("world");
+            world.seed_scenario_world();
+            world.set_templates(vec![TemplateSource::new(
+                "starter",
+                Genome::starter(),
+                GenomeMeta::default(),
+                Brain::starter(),
+            )]);
+            world.bibite_spawns = vec![SettingsSpawn {
+                path: "starter".to_owned(),
+                minimum: 40,
+                spawn_type: SpawnType::Continuous,
+                ..SettingsSpawn::game_defaults()
+            }];
+            world.start_fresh_scenario_spawner();
+            world.set_threads(4);
+            world
+        }
+
+        let mut plain = fresh();
+        let mut held = fresh();
+        for tick in 0..600_u32 {
+            plain.tick();
+            held.hold_pool_probes(tick % 3 != 0);
+            held.tick();
+        }
+        assert_eq!(
+            crate::sim::state_fingerprint(&held),
+            crate::sim::state_fingerprint(&plain)
+        );
+    }
+
+    /// SPEC-051 D1: a pool whose threads run a start hook (the OS request for fast cores) computes what the default pool computes.
+    #[test]
+    fn a_pool_with_a_start_hook_leaves_the_world_bit_identical() {
+        use crate::brain::Brain;
+        use crate::genome::{Genome, GenomeMeta};
+        use crate::settings::{BibiteSpawn as SettingsSpawn, SpawnType};
+
+        fn run(pool: &rayon::ThreadPool) -> u64 {
+            let mut world =
+                World::new(default_settings(), scenario_with_zone_group(), 77).expect("world");
+            world.seed_scenario_world();
+            world.set_templates(vec![TemplateSource::new(
+                "starter",
+                Genome::starter(),
+                GenomeMeta::default(),
+                Brain::starter(),
+            )]);
+            world.bibite_spawns = vec![SettingsSpawn {
+                path: "starter".to_owned(),
+                minimum: 40,
+                spawn_type: SpawnType::Continuous,
+                ..SettingsSpawn::game_defaults()
+            }];
+            world.start_fresh_scenario_spawner();
+            world.set_threads(4);
+            pool.install(|| {
+                for _ in 0..300 {
+                    world.tick();
+                }
+            });
+            crate::sim::state_fingerprint(&world)
+        }
+
+        let plain = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let hooked = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .start_handler(|_| {
+                std::hint::black_box(());
+            })
+            .build()
+            .unwrap();
+        assert_eq!(run(&plain), run(&hooked));
+    }
+
     #[test]
     #[ignore = "very long chunked resume (100k ticks); run manually"]
     fn checkpoint_100k_chunked_resume_matches_single_run() {
@@ -2643,6 +2731,27 @@ mod tests {
         world.apply_settings(tps).expect("simTPS apply");
         assert_eq!((world.clock.tps(), world.settings.sim_tps), (60, 60));
         assert_eq!(world.clock.dt(), world.settings.fixed_dt());
+    }
+
+    /// SPEC-052 H1: the per-tick recount of species members goes through the species that have members (or had them), not through every species
+    /// ever recorded: a world that ran for hours holds thousands of extinct ones and its tick cost must not grow with them.
+    #[test]
+    fn the_species_recount_does_not_visit_extinct_species() {
+        let mut world = World::new(default_settings(), ScenarioData::default(), 5).expect("world");
+        let (genome, brain) = (Genome::starter(), Brain::starter());
+        for n in 0..3000 {
+            world
+                .species
+                .add_template_species(&format!("Zz{n} zzspecies"), "", &genome, &brain);
+        }
+        world.reconcile_species_counts();
+        world.reconcile_species_counts();
+        assert!(
+            world.species.recount_visits() <= 64,
+            "the recount visited {} of {} species",
+            world.species.recount_visits(),
+            world.species.species_count()
+        );
     }
 
     /// `GlobalLineageManager.Awake` subscribes `UpdateEffectiveSpeciesSpan` to the `OnChange` of `speciesGeneticSpan` and of
@@ -3404,6 +3513,45 @@ mod tests {
         assert!(composite.set_star_thresholds([1.0, 2.0, 3.0]).is_err());
     }
 
+    /// SPEC-060 T2: an update that moves nothing leaves the hash as it was, the order inside the cell included, also after a
+    /// checkpoint round trip; one that changes a bit of the position or the radius is written.
+    #[test]
+    fn an_update_that_moves_nothing_leaves_the_spatial_hash_as_it_was() {
+        let empty = || SpatialHash::new(Vec2::splat(-100.0), Vec2::splat(100.0), 10.0);
+        let mut hash = empty();
+        let places: Vec<(crate::arena::Handle, Vec2, f32)> = (0..6u32)
+            .map(|slot| {
+                let handle = crate::arena::Handle::new(slot, 0);
+                (handle, Vec2::new(1.0 + slot as f32, 2.0), 3.0 + slot as f32)
+            })
+            .collect();
+        for &(handle, pos, radius) in &places {
+            assert!(hash.insert(handle, SpatialClass::Bibite, pos, radius));
+        }
+        let before = hash.clone();
+        for &(handle, pos, radius) in places.iter().rev() {
+            assert!(hash.update(handle, SpatialClass::Bibite, pos, radius));
+        }
+        assert!(hash.same_as(&before));
+        let (handle, pos, radius) = places[2];
+        let mut restored = empty();
+        restored
+            .restore_checkpoint_bytes(&hash.capture_checkpoint_bytes())
+            .expect("restore hash");
+        assert!(restored.update(handle, SpatialClass::Bibite, pos, radius));
+        assert_eq!(
+            restored.capture_checkpoint_bytes(),
+            before.capture_checkpoint_bytes()
+        );
+        let nudged = Vec2::new(f32::from_bits(pos.x.to_bits() + 1), pos.y);
+        assert!(hash.update(handle, SpatialClass::Bibite, nudged, radius));
+        assert!(!hash.same_as(&before));
+        assert!(hash.update(handle, SpatialClass::Bibite, pos, radius));
+        assert!(hash.same_as(&before));
+        assert!(hash.update(handle, SpatialClass::Bibite, pos, radius * 2.0));
+        assert!(!hash.same_as(&before));
+    }
+
     #[test]
     fn spatial_hash_checkpoint_preserves_class_slot_maps() {
         let mut hash = SpatialHash::new(Vec2::ZERO, Vec2::splat(2000.0), 100.0);
@@ -3471,6 +3619,182 @@ mod tests {
         let record = world.bibites.get(id).expect("record");
         assert!(!record.fov_seen.pellets.is_empty());
         assert!(record.senses.plant_closeness > 0.0);
+    }
+
+    /// SPEC-058: a handle slot holds one entry. When a newer generation of the slot is inserted while the older
+    /// generation's entry is still in the hash (a bibite died and an egg hatched into its slot before the end-of-tick
+    /// sync), the older entry has to go: otherwise it stays in its cell, unreachable through the slot map, for ever.
+    #[test]
+    fn a_new_generation_in_a_hash_slot_drops_the_old_entry() {
+        let mut hash = SpatialHash::new(Vec2::splat(-100.0), Vec2::splat(100.0), 10.0);
+        let old = crate::arena::Handle::new(3, 0);
+        let new = crate::arena::Handle::new(3, 1);
+        assert!(hash.insert(old, SpatialClass::Bibite, Vec2::new(1.0, 1.0), 2.0));
+        assert!(hash.insert(new, SpatialClass::Bibite, Vec2::new(50.0, 50.0), 2.0));
+        assert_eq!(hash.len(), 1);
+        assert!(!hash.contains(old, SpatialClass::Bibite));
+        let mut scratch = QueryScratch::new();
+        let hits = hash.query_circle(Vec2::new(1.0, 1.0), 5.0, ClassMask::ALL, &mut scratch);
+        assert!(
+            hits.hits.is_empty(),
+            "the dead generation is still in its cell"
+        );
+        // `update` inserts when the handle is absent: same rule.
+        let newer = crate::arena::Handle::new(3, 2);
+        assert!(hash.update(newer, SpatialClass::Bibite, Vec2::new(-50.0, -50.0), 2.0));
+        assert_eq!(hash.len(), 1);
+        let hits = hash.query_circle(Vec2::new(50.0, 50.0), 5.0, ClassMask::ALL, &mut scratch);
+        assert!(
+            hits.hits.is_empty(),
+            "the older generation is still in its cell"
+        );
+    }
+
+    /// SPEC-058 stage 2: a checkpoint written by a build that left ghosts (a save's `.bb8state` sidecar) restores
+    /// without them, so a world saved while affected does not stay blind.
+    #[test]
+    fn a_hash_checkpoint_with_a_ghost_restores_without_it() {
+        let min = Vec2::splat(-100.0);
+        let max = Vec2::splat(100.0);
+        let mut hash = SpatialHash::new(min, max, 10.0);
+        let old = crate::arena::Handle::new(3, 0);
+        let new = crate::arena::Handle::new(3, 1);
+        let other = crate::arena::Handle::new(4, 0);
+        hash.insert(old, SpatialClass::Bibite, Vec2::new(1.0, 1.0), 2.0);
+        hash.insert(other, SpatialClass::Bibite, Vec2::new(1.5, 1.5), 2.0);
+        // What the old `insert` did: the slot map forgot the older generation and the entry stayed in its cell.
+        hash.slot_maps[SpatialClass::Bibite.index()][3] = u32::MAX;
+        hash.insert(new, SpatialClass::Bibite, Vec2::new(50.0, 50.0), 2.0);
+        assert_eq!(hash.len(), 3);
+        let bytes = hash.capture_checkpoint_bytes();
+
+        let mut restored = SpatialHash::new(min, max, 10.0);
+        restored.restore_checkpoint_bytes(&bytes).expect("restore");
+        assert_eq!(restored.len(), 2);
+        assert!(restored.contains(new, SpatialClass::Bibite));
+        assert!(restored.contains(other, SpatialClass::Bibite));
+        let mut scratch = QueryScratch::new();
+        let near = restored.query_circle(Vec2::new(1.0, 1.0), 5.0, ClassMask::ALL, &mut scratch);
+        assert_eq!(
+            near.hits.len(),
+            1,
+            "only the live neighbour is left near the ghost's place"
+        );
+        assert_eq!(near.hits[0].handle, other);
+        // The pruned layout stays consistent: removing and re-adding entries works and a clean checkpoint round-trips.
+        assert!(restored.remove(other, SpatialClass::Bibite));
+        assert!(restored.insert(other, SpatialClass::Bibite, Vec2::new(2.0, 2.0), 2.0));
+        let clean = restored.capture_checkpoint_bytes();
+        let mut again = SpatialHash::new(min, max, 10.0);
+        again
+            .restore_checkpoint_bytes(&clean)
+            .expect("restore clean");
+        assert_eq!(again.capture_checkpoint_bytes(), clean);
+    }
+
+    /// SPEC-058 (tester report: "some bibites can't see anything within their field of view", 8000 bibites, Vision
+    /// Lookup Factor 5X): a bibite that dies in the body phase frees its slot, an egg that hatches in the same tick
+    /// takes it, and the dead bibite's hash entry was left behind as a ghost. Ghosts pile up where bibites die and fill
+    /// the 128-slot overlap buffer of `FindSeenEntities`, so a bibite looking at a ghost pile sees nothing. Every
+    /// bibite with a plant in its cone has to see it within one lookup period, serial and multithreaded.
+    #[test]
+    fn a_slot_reused_in_the_tick_it_was_freed_leaves_no_ghost_that_blinds_vision() {
+        use crate::brain::Brain;
+        use crate::genome::{Genome, GenomeMeta};
+        use crate::pellet::MaterialKind;
+
+        fn run(threads: usize) -> (Vec<u32>, u64) {
+            let mut world =
+                World::new(default_settings(), ScenarioData::default(), 63).expect("world");
+            world.set_threads(threads);
+            world.settings.vision_lookup_updates = 5;
+            // An omnivore's brain: the starter's, plus a bibite input wired, so bibites and pellets share the buffer.
+            let mut brain = Brain::starter();
+            brain
+                .add_synapse_connection(
+                    crate::brain::Input::BibiteCloseness.index(),
+                    crate::brain::FIRST_OUTPUT + crate::brain::Output::Rotate.index(),
+                    0.5,
+                    true,
+                )
+                .expect("synapse");
+            let adult = |pos: Vec2, rot: f32| {
+                let mut spawn =
+                    BibiteSpawn::new(Genome::starter(), GenomeMeta::default(), brain.clone());
+                spawn.vitals = SpawnVitals::Adult;
+                spawn.pos = pos;
+                spawn.rot = rot;
+                spawn
+            };
+            // Viewers in a row, each looking up (+y) at a plant 6 units ahead.
+            let mut viewers = Vec::new();
+            for i in 0..8 {
+                let pos = Vec2::new(-280.0 + 80.0 * i as f32, 0.0);
+                let id = world.bibites.spawn(adult(pos, 0.0)).expect("viewer");
+                world.register_bibite(id);
+                viewers.push(id);
+            }
+            assert!(
+                crate::senses::FovMask::from_brain(&world.bibites.get(viewers[0]).unwrap().brain)
+                    .bibite,
+                "the starter brain looks at bibites, so bibite entries share the overlap buffer"
+            );
+            // Death and birth churn in front of every viewer: a bibite dies there, a newborn far away takes its slot
+            // before the hashes are synced (body phase, then egg phase, then the end-of-tick sync).
+            for &viewer in &viewers {
+                let at = world.bibites.get(viewer).unwrap().pos;
+                for k in 0..200 {
+                    let spot = at + Vec2::new(-1.0 + 0.01 * k as f32, 3.0);
+                    let doomed = world.bibites.spawn(adult(spot, 0.0)).expect("doomed");
+                    world.register_bibite(doomed);
+                    world.bibites.remove(doomed);
+                    let far = Vec2::new(at.x, -300.0 - 0.5 * k as f32);
+                    let newborn = world.bibites.spawn(adult(far, 0.0)).expect("newborn");
+                    world.register_bibite(newborn);
+                }
+            }
+            world.sync_all_hashes();
+            let mut plants = Vec::new();
+            for &viewer in &viewers {
+                let at = world.bibites.get(viewer).unwrap().pos;
+                let plant = world
+                    .pellets
+                    .spawn_with_energy(MaterialKind::Plant, 200.0, at + Vec2::Y * 6.0)
+                    .expect("plant");
+                plants.push(plant);
+            }
+            world.sync_pellet_hash();
+            // One lookup period: each viewer's lookup comes due once, at a different brain tick.
+            for t in 0..5_u32 {
+                for (n, &viewer) in viewers.iter().enumerate() {
+                    let record = world.bibites.get_mut(viewer).expect("viewer");
+                    record.throttle.brain_counter = world.settings.brain_tps - 1;
+                    record.throttle.lookup_counter = (t + n as u32) % 5;
+                    record.throttle.sense_counter = world.settings.vision_sense_updates - 1;
+                }
+                world.step_sensing();
+            }
+            let mut closeness = Vec::new();
+            for (&viewer, plant) in viewers.iter().zip(&plants) {
+                let record = world.bibites.get(viewer).expect("viewer");
+                assert!(
+                    record.fov_seen.pellets.contains(plant),
+                    "the viewer's lookup missed the plant in front of it"
+                );
+                assert!(record.senses.plant_closeness > 0.0, "the viewer is blind");
+                closeness.push(record.senses.plant_closeness.to_bits());
+            }
+            assert_eq!(
+                world.hash.len(),
+                world.bibites.len() + world.pellets.len(),
+                "the hash holds one entry per live bibite and pellet"
+            );
+            (closeness, crate::sim::state_fingerprint(&world))
+        }
+
+        let serial = run(1);
+        let parallel = run(4);
+        assert_eq!(serial, parallel);
     }
 
     #[test]
@@ -5108,6 +5432,134 @@ mod tests {
         );
     }
 
+    /// SPEC-023 stage 1: the load counters are read from the world's own work, so they do not depend on the thread count.
+    #[test]
+    fn load_stats_count_due_senses_and_islands_like_the_serial_world() {
+        let run = |threads: usize| {
+            let mut world = packed_world(400, 90.0);
+            world.set_parallel_gates(crate::sim::ParallelGates::EAGER);
+            world.set_threads(threads);
+            world.run(30);
+            world
+        };
+        let serial = run(1);
+        let stats = serial.load_stats();
+        assert!(stats.sense_due > 0, "{stats:?}");
+        assert!(stats.solver_ticks > 0, "{stats:?}");
+        assert!(stats.islands >= stats.solver_ticks, "{stats:?}");
+        assert!(stats.largest_island >= 2, "{stats:?}");
+        assert!(
+            stats.island_bodies >= u64::from(stats.largest_island),
+            "{stats:?}"
+        );
+        assert!(
+            stats.largest_island_bodies >= u64::from(stats.largest_island),
+            "{stats:?}"
+        );
+        // (The x-order counters say how the broadphase got there - grid or sweep, pool or not - so they do depend on the threads.)
+        let without_order = |stats: crate::sim::LoadStats| crate::sim::LoadStats {
+            order: crate::sim::OrderStats::default(),
+            ..stats
+        };
+        assert_eq!(without_order(stats), without_order(run(4).load_stats()));
+    }
+
+    #[test]
+    fn resetting_phase_timings_clears_the_load_stats_and_sensing_stages_are_timed() {
+        use crate::sim::Stage;
+        let mut world = packed_world(400, 90.0);
+        world.run(30);
+        let timings = world.phase_timings();
+        for stage in [Stage::SenseDue, Stage::SenseHash, Stage::SenseQuery] {
+            assert!(timings.stage_nanos[stage as usize] > 0, "{}", stage.name());
+        }
+        world.reset_phase_timings();
+        assert_eq!(world.load_stats(), crate::sim::LoadStats::default());
+    }
+
+    const PINNED_BRIDGE_FINGERPRINT: u64 = 17_432_946_795_432_055_399;
+
+    /// SPEC-048 D3: the stages that split `build-eggs+held`, `solve` and `bridge-after` are timed, and what they add up to is at most the
+    /// stage they split (they are laps of the same run, started inside it).
+    #[test]
+    fn nested_physics_stages_are_timed_and_add_up_to_at_most_their_parent() {
+        use crate::sim::Stage;
+        let mut world = packed_world(400, 90.0);
+        world.run(30);
+        let timings = world.phase_timings();
+        for stage in [
+            Stage::PhysPromote,
+            Stage::PhysWelds,
+            Stage::PhysAfterBibites,
+            Stage::PhysAfterPellets,
+            Stage::PhysAfterContacts,
+        ] {
+            assert!(
+                timings.stage_nanos[stage as usize] > 0,
+                "{} was not timed: {:?}",
+                stage.name(),
+                timings.stage_nanos
+            );
+        }
+        for parent in Stage::ALL {
+            let parts: u64 = Stage::ALL
+                .into_iter()
+                .filter(|stage| stage.parent() == Some(parent))
+                .map(|stage| timings.stage_nanos[stage as usize])
+                .sum();
+            assert!(
+                parts <= timings.stage_nanos[parent as usize],
+                "the parts of {} add up to more than it",
+                parent.name()
+            );
+        }
+        for stage in Stage::ALL {
+            if let Some(parent) = stage.parent() {
+                assert_eq!(parent.phase(), stage.phase(), "{}", stage.name());
+                assert!(parent.parent().is_none(), "{}", stage.name());
+            }
+        }
+    }
+
+    /// SPEC-048 D1: a world with eggs, bibites that hold things and sleeping corpses ends every tick in the same state serial and on the pool,
+    /// and in the state the bridge made before SPEC-048 touched it (the fingerprint was fixed from the code of `develop`).
+    #[test]
+    fn bridge_world_with_eggs_corpses_and_grabs_keeps_its_fingerprint_serial_and_pooled() {
+        let build = |threads: usize| {
+            let mut settings = default_settings();
+            settings.brain_tps = 1_000_000;
+            settings.independents.limit_bibite_birth = false;
+            let mut world = packed_world_with(240, 300.0, settings);
+            world.set_parallel_gates(crate::sim::ParallelGates::EAGER);
+            world.set_threads(threads);
+            world.run(2);
+            let ids: Vec<BibiteId> = world.bibites.ids().collect();
+            for (index, id) in ids.into_iter().enumerate() {
+                if index % 3 != 0 {
+                    continue;
+                }
+                if index % 9 == 0 {
+                    let record = world.bibites.get_mut(id).expect("record");
+                    record.egg_layer.is_mature = true;
+                    record.egg_layer.capacity = record.egg_layer.capacity.max(2);
+                    record.egg_layer.progress = record.egg_layer.progress.max(2.0);
+                }
+                assert!(world.kill_bibite(id));
+            }
+            world.run(40);
+            world
+        };
+        let serial = crate::sim::state_fingerprint(&build(1));
+        for threads in [4, 8] {
+            assert_eq!(
+                serial,
+                crate::sim::state_fingerprint(&build(threads)),
+                "{threads} threads"
+            );
+        }
+        assert_eq!(serial, PINNED_BRIDGE_FINGERPRINT);
+    }
+
     /// Bodies whose boxes start at exactly the same x (a line of upright bibites) have an x order that is all ties: the
     /// sort and the sweep are cut differently in parallel, yet the contacts, the order of the solver and everything
     /// after it must come out the same.
@@ -5631,7 +6083,165 @@ mod tests {
                 stats.asleep > 300 && stats.slept > 300 && stats.promoted > 0 && stats.woken > 0,
                 "{name}: the layer hardly did anything: {stats:?}"
             );
+            // The kicked pellets coast while the drag takes their speed (SPEC-041 etapa 4), and the world is still the same.
+            assert!(stats.coasted > 50, "{name}: nothing coasted: {stats:?}");
         }
+    }
+
+    /// SPEC-041 etapa 4: the default layer (relaxed) with coasting pellets leaves the world byte for byte as the same layer without
+    /// coasting, serial and on the pool, while bibites wander through pellets that are kicked, spun, resized and removed.
+    #[test]
+    fn coasting_pellets_leave_the_world_as_the_layer_without_coasting() {
+        for relaxed in [false, true] {
+            let build = |threads: usize, coasting: bool| {
+                let mut settings = default_settings();
+                settings.independents.biomass_density *= 10.0;
+                let mut world = audit_world_with(150, settings);
+                world.set_parallel_gates(crate::sim::ParallelGates {
+                    settle_rotation: relaxed,
+                    ..crate::sim::ParallelGates::EAGER
+                });
+                world.set_threads(threads);
+                world.set_pellet_coasting(coasting);
+                world
+            };
+            let worlds = run_same_checkpoints(
+                vec![
+                    ("without coasting".to_owned(), build(1, false)),
+                    ("coasting".to_owned(), build(1, true)),
+                    ("coasting, 8 threads".to_owned(), build(8, true)),
+                ],
+                10,
+                15,
+                |world, round| {
+                    if round % 3 == 1 {
+                        let ids: Vec<PelletId> = world.pellets.ids().collect();
+                        for (index, id) in ids.into_iter().enumerate() {
+                            match (index + round) % 23 {
+                                0 => {
+                                    world.pellets.set_velocity(id, Vec2::new(12.0, -7.0));
+                                }
+                                5 => {
+                                    world.pellets.set_angular_velocity(id, 1.5);
+                                }
+                                9 => {
+                                    world.pellets.add_amount(id, 3.0);
+                                }
+                                17 => world.despawn_pellet(id),
+                                _ => {}
+                            }
+                        }
+                    }
+                },
+            );
+            assert_eq!(worlds[0].1.pellet_sleep_stats().coasted, 0);
+            for (name, world) in &worlds[1..] {
+                let stats = world.pellet_sleep_stats();
+                assert!(
+                    stats.coasted > 1_000,
+                    "{name} (relaxed {relaxed}): hardly anything coasted: {stats:?}"
+                );
+            }
+        }
+    }
+
+    /// SPEC-041 etapa 5: corpses at rest left out of the step leave the world byte for byte as it is without the layer, serial and on the
+    /// pool, while the living wander among them and the corpses are pushed, moved, eaten and killed anew.
+    #[test]
+    fn resting_corpses_leave_the_world_as_it_would_be_without_the_layer() {
+        let build = |threads: usize, on: bool| {
+            let mut settings = default_settings();
+            settings.scenario.corpses_enabled = true;
+            let mut world = audit_world_with(160, settings);
+            world.set_parallel_gates(crate::sim::ParallelGates::EAGER);
+            world.set_threads(threads);
+            world.set_corpse_sleep(on);
+            let ids: Vec<BibiteId> = world.bibites.ids().collect();
+            for (index, id) in ids.into_iter().enumerate() {
+                if index % 2 == 0 {
+                    assert!(world.kill_bibite(id));
+                }
+            }
+            world.step_death_resolution();
+            // The dead lie still at once (a corpse that slides takes a thousand ticks to come to rest).
+            let ids: Vec<BibiteId> = world.bibites.ids().collect();
+            for id in ids {
+                if let Some(record) = world.bibites.get_mut(id)
+                    && record.is_corpse
+                {
+                    record.vel = Vec2::ZERO;
+                    record.ang_vel = 0.0;
+                }
+            }
+            world
+        };
+        let worlds = run_same_checkpoints(
+            vec![
+                ("without the layer".to_owned(), build(1, false)),
+                ("layer".to_owned(), build(1, true)),
+                ("layer, 8 threads".to_owned(), build(8, true)),
+            ],
+            12,
+            20,
+            |world, round| {
+                let ids: Vec<BibiteId> = world.bibites.ids().collect();
+                let mut corpse_number = 0usize;
+                for id in ids {
+                    let Some(record) = world.bibites.get_mut(id) else {
+                        continue;
+                    };
+                    if !record.is_corpse {
+                        if round == 6 && corpse_number % 3 == 0 {
+                            record.body.health.amount = -1.0;
+                        }
+                        continue;
+                    }
+                    corpse_number += 1;
+                    match (corpse_number + round) % 9 {
+                        0 if round % 2 == 1 => record.vel = Vec2::new(6.0, -4.0),
+                        4 if round % 3 == 2 => record.pos += Vec2::new(1.5, 0.0),
+                        7 if round % 4 == 3 => record.ang_vel = 0.8,
+                        _ => {}
+                    }
+                }
+            },
+        );
+        assert_eq!(worlds[0].1.corpse_sleep_stats().skipped, 0);
+        for (name, world) in &worlds[1..] {
+            let stats = world.corpse_sleep_stats();
+            assert!(
+                stats.skipped > 5_000 && stats.slept > 50 && stats.touched > 0 && stats.changed > 0,
+                "{name}: the layer hardly did anything: {stats:?}"
+            );
+        }
+    }
+
+    /// SPEC-041 etapa 6: the resting-pellet layer's rule (pellets against bodies) counts the living only. A world of a few pellets and many
+    /// corpses kept the layer off, and every pellet in the step, for as long as the corpses lasted.
+    #[test]
+    fn corpses_do_not_turn_the_resting_pellet_layer_off() {
+        let mut settings = default_settings();
+        settings.scenario.corpses_enabled = true;
+        let mut world = audit_world_with(300, settings);
+        world.set_parallel_gates(crate::sim::ParallelGates::FIXED);
+        let pellets: Vec<PelletId> = world.pellets.ids().collect();
+        assert!(pellets.len() >= 64, "{} pellets", pellets.len());
+        for id in pellets.into_iter().skip(64) {
+            world.despawn_pellet(id);
+        }
+        // 64 pellets: four times that is under the 300 bodies, but over the 20 that live.
+        let ids: Vec<BibiteId> = world.bibites.ids().collect();
+        for id in ids.into_iter().skip(20) {
+            assert!(world.kill_bibite(id));
+        }
+        world.step_death_resolution();
+        assert_eq!(world.bibites.len(), 300, "the dead stay as corpses");
+        world.run(5);
+        assert!(
+            world.pellet_sleep_stats().ticks > 0,
+            "the corpses kept the layer off: {:?}",
+            world.pellet_sleep_stats()
+        );
     }
 
     /// The same with every kind of pass-B turn (vomited pellets that fly and settle, grabbed ones that follow a mouth,
@@ -5778,6 +6388,462 @@ mod tests {
                 stats.slept > 200 && stats.promoted > 0 && stats.woken > 0 && stats.overlapped > 5,
                 "{name}: the layer hardly did anything: {stats:?}"
             );
+        }
+    }
+
+    /// An animator that gives the drag a new value at every evaluation: up, down to nothing, and up again.
+    fn drag_changer() -> SettingsChanger {
+        use crate::settings::{SettingBase, SplinePoint};
+        SettingsChanger {
+            name: "Season Cycle".to_owned(),
+            settings_bases: vec![SettingBase {
+                key: "dragCoefficient".to_owned(),
+                base: 5.0,
+            }],
+            points: vec![
+                SplinePoint::new(0.0, 1.0),
+                SplinePoint::new(2.0, 3.0),
+                SplinePoint::new(4.0, 0.0),
+                SplinePoint::new(5.0, 1.0),
+            ],
+            repeat: true,
+            start: 0.0,
+        }
+    }
+
+    /// A world of 160 bibites, half of them corpses that lie still, with the drag animated.
+    fn corpses_under_an_animated_drag(threads: usize, layer: bool) -> World {
+        let mut settings = default_settings();
+        settings.scenario.corpses_enabled = true;
+        let mut world = audit_world_with(160, settings);
+        world.set_parallel_gates(crate::sim::ParallelGates::EAGER);
+        world.set_threads(threads);
+        world.set_corpse_sleep(layer);
+        world
+            .add_settings_changer(drag_changer())
+            .expect("a valid animator");
+        let ids: Vec<BibiteId> = world.bibites.ids().collect();
+        for id in ids.into_iter().step_by(2) {
+            assert!(world.kill_bibite(id));
+        }
+        world.step_death_resolution();
+        let ids: Vec<BibiteId> = world.bibites.ids().collect();
+        for id in ids {
+            if let Some(record) = world.bibites.get_mut(id)
+                && record.is_corpse
+            {
+                record.vel = Vec2::ZERO;
+                record.ang_vel = 0.0;
+            }
+        }
+        world
+    }
+
+    /// SPEC-060 T1: the corpse turns leave the world the same serial and on the pool, with corpses at rest, bitten, pushed,
+    /// renewed by the animated drag and burst.
+    #[test]
+    fn corpse_turns_leave_the_world_the_same_serial_and_on_the_pool() {
+        for animated in [false, true] {
+            let build = |threads: usize| {
+                let mut world = corpses_under_an_animated_drag(threads, true);
+                if !animated {
+                    world.clear_settings_changers();
+                }
+                world
+            };
+            let worlds = run_same_checkpoints(
+                vec![
+                    ("serial".to_owned(), build(1)),
+                    ("8 threads".to_owned(), build(8)),
+                ],
+                8,
+                20,
+                |world, round| {
+                    let ids: Vec<BibiteId> = world.bibites.ids().collect();
+                    let mut corpse_number = 0usize;
+                    for id in ids {
+                        if !world.bibites.get(id).is_some_and(|record| record.is_corpse) {
+                            continue;
+                        }
+                        corpse_number += 1;
+                        let choice = (corpse_number + round) % 13;
+                        if choice > 2 {
+                            continue;
+                        }
+                        let record = world.bibites.get_mut(id).expect("record");
+                        match choice {
+                            // A bite: health only.
+                            0 => record.body.health.amount *= 0.8,
+                            // A push.
+                            1 => record.vel = Vec2::new(5.0, -3.0),
+                            // Too little left: the next decay bursts it.
+                            _ if round % 3 == 0 => {
+                                record.body.health.amount = -0.01 * record.body.health.max_amount;
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+            );
+            let serial = worlds[0].1.bibite_scratch.serial_corpse_turns;
+            let pooled = worlds[1].1.pass_b_lanes().corpses_in_sweep;
+            assert!(
+                serial > 2_000 && pooled > 2_000,
+                "hardly any corpse turn ran: serial {serial}, pool {pooled}"
+            );
+            for (name, world) in &worlds {
+                let stats = world.corpse_sleep_stats();
+                assert!(
+                    stats.asleep > 30,
+                    "{name}: hardly any corpse rests: {stats:?}"
+                );
+            }
+            let corpses = worlds[0]
+                .1
+                .bibites
+                .iter()
+                .filter(|(_, record)| record.is_corpse)
+                .count();
+            assert!(corpses < 80, "no corpse burst: {corpses}");
+        }
+    }
+
+    /// SPEC-060 T3: the HUD's counts and the rad count equal a full recount on every tick of a run where corpses appear, decay
+    /// and burst.
+    #[test]
+    fn the_hud_counts_equal_a_recount_while_corpses_decay_and_burst() {
+        for threads in [1, 8] {
+            let mut world = corpses_under_an_animated_drag(threads, true);
+            let mut corpses_seen = std::collections::BTreeSet::new();
+            for tick in 0..120 {
+                if tick % 20 == 10 {
+                    let ids: Vec<BibiteId> = world.bibites.ids().collect();
+                    let living: Vec<BibiteId> = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| world.bibites.get(*id).is_some_and(|r| !r.is_corpse))
+                        .take(4)
+                        .collect();
+                    for id in living {
+                        assert!(world.kill_bibite(id));
+                    }
+                    let burst = ids
+                        .iter()
+                        .copied()
+                        .filter(|id| world.bibites.get(*id).is_some_and(|r| r.is_corpse))
+                        .take(3)
+                        .collect::<Vec<_>>();
+                    for id in burst {
+                        let record = world.bibites.get_mut(id).expect("record");
+                        record.body.health.amount = -0.01 * record.body.health.max_amount;
+                    }
+                }
+                world.run(1);
+                let (population, corpses, generation, age_hours) = world.hud_population_stats();
+                let (mut living, mut dead, mut generations, mut ages, mut rad) =
+                    (0u32, 0u32, 0u64, 0.0f64, 0usize);
+                for (_, record) in world.bibites.iter() {
+                    rad +=
+                        usize::from(!record.body.dead && !record.is_corpse && record.meta.is_rad);
+                    if record.is_corpse {
+                        dead += 1;
+                        continue;
+                    }
+                    living += 1;
+                    generations += u64::from(record.meta.generation);
+                    ages += f64::from(record.clock.time_alive);
+                }
+                corpses_seen.insert(dead);
+                assert_eq!(
+                    (population, corpses),
+                    (living, dead),
+                    "{threads} threads, tick {tick}"
+                );
+                assert_eq!(world.bibites.rad_bibites(), rad, "tick {tick}");
+                let count = f64::from(living.max(1));
+                assert!(
+                    (f64::from(generation) - generations as f64 / count).abs() < 1e-3,
+                    "{threads} threads, tick {tick}: generation {generation}"
+                );
+                // On the pool the sweep does not mark the summaries of the living, so their mean age lags there (independent of
+                // the corpses): the age is checked where it is kept current.
+                assert!(
+                    threads > 1 || (f64::from(age_hours) - ages / count / 3600.0).abs() < 1e-7,
+                    "{threads} threads, tick {tick}: age {age_hours}"
+                );
+            }
+            assert!(corpses_seen.len() > 3, "{corpses_seen:?}");
+        }
+    }
+
+    /// SPEC-053 D7: an animated drag leaves the corpses at rest asleep. Their damping is made of the drag, and every change of its bits
+    /// used to wake nearly all of them for a step that handed back the same pose.
+    #[test]
+    fn an_animated_drag_does_not_wake_the_resting_corpses() {
+        for threads in [1, 8] {
+            let mut world = corpses_under_an_animated_drag(threads, true);
+            world.run(30);
+            let (before, drag) = (
+                world.corpse_sleep_stats(),
+                world.settings.scenario.drag_coefficient,
+            );
+            world.run(100);
+            let after = world.corpse_sleep_stats();
+            assert_ne!(
+                drag.to_bits(),
+                world.settings.scenario.drag_coefficient.to_bits(),
+                "the animator does not move the drag"
+            );
+            assert!(after.asleep > 30, "hardly any corpse rests: {after:?}");
+            let changed = after.changed - before.changed;
+            assert!(
+                changed < after.asleep as u64,
+                "{threads} threads: {changed} wake-ups by a change in 100 ticks, {} corpses asleep: the drag wakes them",
+                after.asleep
+            );
+        }
+    }
+
+    /// SPEC-053 D7: with the drag animated (down to nothing and back), the world comes out byte for byte as without the resting-corpse
+    /// layer, serial and on the pool, with corpses that are pushed, moved, spun and left with a speed too small to move them.
+    #[test]
+    fn resting_corpses_under_an_animated_drag_leave_the_world_as_it_would_be_without_the_layer() {
+        let worlds = run_same_checkpoints(
+            vec![
+                (
+                    "without the layer".to_owned(),
+                    corpses_under_an_animated_drag(1, false),
+                ),
+                ("layer".to_owned(), corpses_under_an_animated_drag(1, true)),
+                (
+                    "layer, 8 threads".to_owned(),
+                    corpses_under_an_animated_drag(8, true),
+                ),
+            ],
+            12,
+            20,
+            |world, round| {
+                let ids: Vec<BibiteId> = world.bibites.ids().collect();
+                let mut corpse_number = 0usize;
+                for id in ids {
+                    let Some(record) = world.bibites.get_mut(id) else {
+                        continue;
+                    };
+                    if !record.is_corpse {
+                        continue;
+                    }
+                    corpse_number += 1;
+                    match (corpse_number + round) % 11 {
+                        0 if round % 2 == 1 => record.vel = Vec2::new(6.0, -4.0),
+                        2 => record.vel = Vec2::new(f32::from_bits(3), -f32::from_bits(40)),
+                        4 if round % 3 == 2 => record.pos += Vec2::new(1.5, 0.0),
+                        6 => record.ang_vel = 1e-30,
+                        7 if round % 4 == 3 => record.ang_vel = 0.8,
+                        _ => {}
+                    }
+                }
+            },
+        );
+        for (name, world) in &worlds[1..] {
+            let stats = world.corpse_sleep_stats();
+            assert!(
+                stats.skipped > 3_000 && stats.slept > 30 && stats.changed > 0,
+                "{name}: the layer hardly did anything: {stats:?}"
+            );
+        }
+    }
+
+    /// SPEC-059 T3: parked sleepers (their bodies, boxes and solver copies left where the last step put them) leave the world byte for
+    /// byte as without the layer, serial and on the pool, while corpses are bitten, burst (which shifts the dense positions of the
+    /// others) and killed anew, under a still and an animated drag.
+    #[test]
+    fn parked_corpses_leave_the_world_as_it_would_be_without_the_layer() {
+        for animated in [false, true] {
+            let build = |threads: usize, layer: bool| {
+                let mut world = corpses_under_an_animated_drag(threads, layer);
+                if !animated {
+                    world.clear_settings_changers();
+                }
+                world
+            };
+            let before = build(1, true).bibites.len();
+            let worlds = run_same_checkpoints(
+                vec![
+                    ("without the layer".to_owned(), build(1, false)),
+                    ("layer".to_owned(), build(1, true)),
+                    ("layer, 8 threads".to_owned(), build(8, true)),
+                ],
+                12,
+                15,
+                |world, round| {
+                    let ids: Vec<BibiteId> = world.bibites.ids().collect();
+                    let mut number = 0usize;
+                    for id in ids {
+                        let Some(record) = world.bibites.get_mut(id) else {
+                            continue;
+                        };
+                        if !record.is_corpse {
+                            if round == 5 && number.is_multiple_of(7) {
+                                record.body.health.amount = -1.0;
+                            }
+                            continue;
+                        }
+                        number += 1;
+                        match (number + 3 * round) % 23 {
+                            // Burst: gone from the store, so every later dense position moves.
+                            0 => record.body.health.amount = -1.0,
+                            // Bitten.
+                            5 => record.body.health.amount *= 0.6,
+                            9 => record.pos += Vec2::new(1.5, 0.0),
+                            _ => {}
+                        }
+                    }
+                },
+            );
+            assert!(
+                worlds[0].1.bibites.len() < before,
+                "animated {animated}: no corpse burst"
+            );
+            for (name, world) in &worlds[1..] {
+                let stats = world.corpse_sleep_stats();
+                assert!(
+                    stats.skipped > 2_000 && stats.slept > 30 && stats.changed > 0,
+                    "animated {animated}, {name}: the layer hardly did anything: {stats:?}"
+                );
+            }
+        }
+    }
+
+    /// SPEC-053: an animated drag leaves the pellets at rest asleep. Every change of its bits used to wake them all, and a long game with a
+    /// season cycle on the drag spent its ticks on thousands of pellets that did not move.
+    #[test]
+    fn an_animated_drag_does_not_wake_the_resting_pellets() {
+        let mut settings = default_settings();
+        settings.independents.biomass_density *= 10.0;
+        let mut world = audit_world_with(10, settings);
+        world.set_threads(1);
+        world.set_parallel_gates(crate::sim::ParallelGates::FIXED);
+        world
+            .add_settings_changer(drag_changer())
+            .expect("a valid animator");
+        world.run(300);
+        let (before, drag) = (
+            world.pellet_sleep_stats(),
+            world.settings.scenario.drag_coefficient,
+        );
+        world.run(200);
+        let after = world.pellet_sleep_stats();
+        assert_ne!(
+            drag.to_bits(),
+            world.settings.scenario.drag_coefficient.to_bits(),
+            "the animator does not move the drag"
+        );
+        let pellets = world.pellets.len() as u64;
+        assert!(pellets > 300, "{pellets} pellets");
+        let slept = (after.slept - before.slept) as f64 / 200.0;
+        assert!(
+            slept < pellets as f64 * 0.02,
+            "{slept:.1} of {pellets} pellets fell asleep per tick: the drag wakes them"
+        );
+        assert!(
+            after.asleep as u64 * 10 > pellets * 8,
+            "only {} of {pellets} pellets rest",
+            after.asleep
+        );
+    }
+
+    /// SPEC-053: with the drag animated, the world comes out as it would without the resting-pellet layer (but for the rotation of the
+    /// pellets, which the relaxed layer lets be: put back to zero every round), serial and on the pool: kicked pellets coast while the
+    /// drag changes, piles rest, and the drag goes down to nothing and back.
+    #[test]
+    fn an_animated_drag_leaves_the_world_as_it_would_be_without_the_sleeping_layer() {
+        for relaxed in [false, true] {
+            let build = |threads: usize, sleeping: bool| {
+                let mut settings = default_settings();
+                settings.independents.biomass_density *= 10.0;
+                let mut world = audit_world_with(60, settings);
+                let gates = crate::sim::ParallelGates {
+                    settle_rotation: relaxed,
+                    ..crate::sim::ParallelGates::EAGER
+                };
+                world.set_parallel_gates(if sleeping {
+                    gates
+                } else {
+                    gates.without_sleep()
+                });
+                world.set_threads(threads);
+                world
+                    .add_settings_changer(drag_changer())
+                    .expect("a valid animator");
+                let ids: Vec<PelletId> = world.pellets.ids().collect();
+                for (index, id) in ids.into_iter().enumerate() {
+                    if index % 5 == 0
+                        && let Some(pos) = world.pellets.pos(id)
+                    {
+                        for offset in [Vec2::new(3.0, 0.5), Vec2::new(0.5, 3.0)] {
+                            world.pellets.spawn(crate::pellet::PelletSpawn::new(
+                                crate::pellet::MaterialKind::Plant,
+                                20.0,
+                                pos + offset,
+                            ));
+                        }
+                    }
+                }
+                world
+            };
+            let mut worlds = vec![
+                ("no sleeping".to_owned(), build(1, false)),
+                ("sleeping".to_owned(), build(1, true)),
+                ("sleeping, 8 threads".to_owned(), build(8, true)),
+            ];
+            let encode = |world: &World| {
+                world
+                    .capture_checkpoint_state()
+                    .expect("checkpoint")
+                    .encode()
+                    .expect("encoded checkpoint")
+            };
+            for round in 1..=10 {
+                for (_, world) in &mut worlds {
+                    let ids: Vec<PelletId> = world.pellets.ids().collect();
+                    if round % 3 == 1 {
+                        for (index, id) in ids.into_iter().enumerate() {
+                            match index % 23 {
+                                0 => {
+                                    world.pellets.set_velocity(id, Vec2::new(12.0, -7.0));
+                                }
+                                5 => {
+                                    world.pellets.set_angular_velocity(id, 1.5);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    world.run(60);
+                    if relaxed {
+                        let ids: Vec<PelletId> = world.pellets.ids().collect();
+                        for id in ids {
+                            world.pellets.set_rotation(id, 0.0);
+                        }
+                    }
+                }
+                let expected = encode(&worlds[0].1);
+                for (name, world) in &worlds[1..] {
+                    let actual = encode(world);
+                    assert!(
+                        actual == expected,
+                        "{name} (relaxed {relaxed}) differs after round {round}: {}",
+                        first_difference(&expected, &actual)
+                    );
+                }
+            }
+            for (name, world) in &worlds[1..] {
+                let stats = world.pellet_sleep_stats();
+                assert!(
+                    stats.asleep > 300 && stats.coasted > 100 && stats.promoted > 0,
+                    "{name} (relaxed {relaxed}): the layer hardly did anything: {stats:?}"
+                );
+            }
         }
     }
 

@@ -899,7 +899,10 @@ pub(super) fn run_screenshot(
             app.open_editor_from_library(None, false);
         }
         if let (Some(rows), Some(session)) = (args.editor_scroll, app.bibite_editor.as_mut()) {
-            session.view.scroll_rows = rows.min(template_editor_ui::max_scroll_rows());
+            session.view.scroll_rows = rows.min(template_editor_ui::max_scroll_rows(
+                app.camera.screen.x,
+                app.camera.screen.y,
+            ));
         }
         if let (true, Some(session)) = (args.editor_info, app.bibite_editor.as_mut()) {
             session.view.info_open = true;
@@ -1125,7 +1128,13 @@ pub(super) fn run_screenshot(
         app.cursor = point;
         // The Graphs panel's legend opens while the pointer rests on its "?" button.
         app.graphs_legend_open = app.panels.is_open(ui::PanelKind::Graphs)
-            && hud::graphs_legend_hovered(&app, point, false, args.width as f32);
+            && hud::graphs_legend_hovered(
+                &app,
+                point,
+                false,
+                args.width as f32,
+                args.height as f32,
+            );
         let frame = build_ui_frame(&app, themed, args.width as f32, args.height as f32);
         let over_ui = frame.widget_at(point).is_some();
         app.update_tooltip(&frame, point, over_ui, 1.0);

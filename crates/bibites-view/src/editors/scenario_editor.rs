@@ -151,6 +151,8 @@ pub struct EditorState {
     pub save_name: String,
     /// Description typed into the save form.
     pub save_description: String,
+    /// The caret and the selection of the name (0) and of the description (1) in the save form.
+    pub save_carets: [crate::text_field::Caret; 2],
     /// Captured zone-preview PNG bytes for the saved bundle (`img.png`).
     pub save_preview_png: Option<Vec<u8>>,
     /// Captured zone-preview texture displayed in the save form.
@@ -159,7 +161,9 @@ pub struct EditorState {
     pub animator: crate::animator_session::Session,
     /// The card whose name is being typed (`ze::zone_ref` reference) and the text so far.
     pub name_edit: Option<(u16, String)>,
-    /// The caret and the selection of the name being typed.
+    /// The default-bibite row whose custom tag field has the focus (each keystroke writes the tag).
+    pub tag_edit: Option<u16>,
+    /// The caret and the selection of the name or the tag being typed.
     pub name_caret: crate::text_field::Caret,
     /// The slider row whose value is being typed.
     pub value_edit: Option<crate::value_edit::ValueEdit>,
@@ -201,10 +205,12 @@ impl EditorState {
             open_items: Vec::new(),
             save_name: String::new(),
             save_description: String::new(),
+            save_carets: [crate::text_field::Caret::default(); 2],
             save_preview_png: None,
             save_preview: None,
             animator: crate::animator_session::Session::default(),
             name_edit: None,
+            tag_edit: None,
             name_caret: crate::text_field::Caret::default(),
             value_edit: None,
             pointer: Pointer::default(),
@@ -1354,6 +1360,8 @@ pub struct EditorReflow {
     pub preview: [f32; 4],
     /// How far the left and the right edge of the estimation lines (under the preview) move right.
     pub estimation_dx: [f32; 2],
+    /// How far the estimation lines move down (they hang under the preview: a taller canvas takes them down with it).
+    pub estimation_dy: f32,
 }
 
 impl EditorReflow {
@@ -1364,7 +1372,23 @@ impl EditorReflow {
         let [x0, y0, x1, y1] = PREVIEW_SQUARE;
         [x0 + dx, y0 + dy, x1 + dx + dw, y1 + dy + dh]
     }
+
+    /// Where the zones are drawn: `ZonePreview/BackGround/Zones`, the parent `ZonePreview.OnParentRectTransformChange` sizes the zones by, which is
+    /// the preview's square less its frame (`BackGround` is `sizeDelta (-24, -24)`).
+    #[must_use]
+    pub fn zones_square(&self) -> [f32; 4] {
+        let [x0, y0, x1, y1] = self.preview_square();
+        [
+            x0 + PREVIEW_FRAME,
+            y0 + PREVIEW_FRAME,
+            x1 - PREVIEW_FRAME,
+            y1 - PREVIEW_FRAME,
+        ]
+    }
 }
+
+/// The frame of the preview's square around its zones (`ZonePreview/BackGround`: `sizeDelta (-24, -24)`), reference px a side.
+pub const PREVIEW_FRAME: f32 = 12.0;
 
 /// The preview's square in the capture (`ZonePreview` under `Preview Holder`), reference px, y down.
 pub const PREVIEW_SQUARE: [f32; 4] = [1173.0, 190.0, 1880.0, 897.0];
@@ -1465,14 +1489,16 @@ pub fn build(captured: &Node, input: &EditorInput<'_>) -> Option<EditorBuild> {
     } else {
         Vec::new()
     };
-    crate::text_field::set_display_caret(if state.name_edit.is_some() {
-        state.name_caret
-    } else {
-        crate::text_field::Caret {
-            pos: usize::MAX,
-            anchor: None,
-        }
-    });
+    crate::text_field::set_display_caret(
+        if state.name_edit.is_some() || state.tag_edit.is_some() {
+            state.name_caret
+        } else {
+            crate::text_field::Caret {
+                pos: usize::MAX,
+                anchor: None,
+            }
+        },
+    );
     if !groups.is_empty() {
         let dyn_input = DynInput {
             reflow: dyn_panel::ListReflow {
@@ -1504,6 +1530,7 @@ pub fn build(captured: &Node, input: &EditorInput<'_>) -> Option<EditorBuild> {
                     .name_edit
                     .as_ref()
                     .map(|(reference, text)| (*reference, text.as_str())),
+                tag_edit: state.tag_edit,
             }),
         };
         let (scroll_geometry, wide_geometry) = (
@@ -1608,7 +1635,8 @@ pub fn build(captured: &Node, input: &EditorInput<'_>) -> Option<EditorBuild> {
             if let Some([_, y0, x1, y1]) = dyn_panel::rect_of(info) {
                 let x1 = x1 + input.reflow.estimation_dx[1];
                 let left = x1 - (input.measure)(&text, size).ceil();
-                dyn_panel::set_rect(info, left, y0, x1, y1);
+                let dy = input.reflow.estimation_dy;
+                dyn_panel::set_rect(info, left, y0 + dy, x1, y1 + dy);
                 value_left = Some(left);
             }
             dyn_panel::set_text(info, &text);
@@ -1618,7 +1646,14 @@ pub fn build(captured: &Node, input: &EditorInput<'_>) -> Option<EditorBuild> {
                 dyn_panel::find_mut(&mut root, &|n: &Node| in_line(n, "Text (TMP)"))
             && let Some([x0, y0, _, y1]) = dyn_panel::rect_of(label)
         {
-            dyn_panel::set_rect(label, x0 + input.reflow.estimation_dx[0], y0, left, y1);
+            let dy = input.reflow.estimation_dy;
+            dyn_panel::set_rect(
+                label,
+                x0 + input.reflow.estimation_dx[0],
+                y0 + dy,
+                left,
+                y1 + dy,
+            );
         }
     }
     if let Some((nodes, popup_hits, popup_tips)) = creator {
@@ -1683,5 +1718,73 @@ mod slider_tests {
         check_slider(&mut ed, setting, fraction, |ed, x| {
             ed.drag_to(x, tps);
         });
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+    use bibites_core::settings::{BibiteSpawn, Tagging};
+
+    /// SPEC-038 D2: the custom tag field of a default bibite in the menu's Scenario Editor.
+    #[test]
+    fn spawner_custom_tag_is_editable_in_the_menu_editor() {
+        use crate::value_edit::CaretKey;
+        let tps = [0; 5];
+        let mut scenario = ScenarioData::default();
+        scenario.bibite_spawns.push(BibiteSpawn {
+            tagging: Tagging::CustomTagging,
+            tag: "ab".to_owned(),
+            ..BibiteSpawn::game_defaults()
+        });
+        scenario.bibite_spawns.push(BibiteSpawn {
+            tagging: Tagging::NoTagging,
+            ..BibiteSpawn::game_defaults()
+        });
+        let mut ed = EditorState::new(
+            PathBuf::new(),
+            SimSettings::default(),
+            scenario,
+            None,
+            String::new(),
+            String::new(),
+        );
+        let tag = |ed: &EditorState, row: usize| ed.scenario.bibite_spawns[row].tag.clone();
+        // A row without custom tagging has no tag field.
+        assert!(!ed.apply(UiAction::BibiteTagEdit(1), tps));
+        assert!(!ed.field_open());
+        // A click focuses the field with the caret at the end; each key writes the tag at once.
+        assert!(ed.apply(UiAction::BibiteTagEdit(0), tps));
+        assert!(ed.field_open());
+        ed.type_into_field('c');
+        assert_eq!(tag(&ed, 0), "abc");
+        ed.key_in_field(Some(CaretKey::Left), false, false);
+        ed.backspace_in_field();
+        assert_eq!(tag(&ed, 0), "ac");
+        ed.key_in_field(Some(CaretKey::Home), false, false);
+        ed.key_in_field(None, true, false);
+        assert_eq!(tag(&ed, 0), "c");
+        ed.paste_into_field("pack-");
+        assert_eq!(tag(&ed, 0), "pack-c");
+        // Enter only takes the focus off: the tag stays.
+        ed.submit_edit();
+        assert!(!ed.field_open());
+        assert_eq!(tag(&ed, 0), "pack-c");
+        // Escape and a press elsewhere do the same.
+        assert!(ed.apply(UiAction::BibiteTagEdit(0), tps));
+        ed.key_in_field(Some(CaretKey::SelectAll), false, false);
+        ed.type_into_field('z');
+        assert!(ed.cancel_edit());
+        assert_eq!(tag(&ed, 0), "z");
+        assert!(ed.apply(UiAction::BibiteTagEdit(0), tps));
+        ed.apply(UiAction::Consume, tps);
+        assert!(!ed.field_open());
+        // At most `TAG_MAX_CHARS` characters.
+        assert!(ed.apply(UiAction::BibiteTagEdit(0), tps));
+        ed.paste_into_field(&"x".repeat(150));
+        assert_eq!(
+            tag(&ed, 0).chars().count(),
+            crate::text_field::TAG_MAX_CHARS
+        );
     }
 }

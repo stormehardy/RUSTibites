@@ -277,7 +277,14 @@ impl SavePanel {
                 is_int: false,
             }
             .format(app.world.settings.independents.simulation_size),
-            bibites: app.world.bibites.len() + app.world.eggs.len(),
+            // `SaveGamePanel.OpenPanel`: `BibiteTracker.bibites.Count + eggs.Count`, and `Die()` takes a bibite out of the tracker, so corpses do not count.
+            bibites: app
+                .world
+                .bibites
+                .iter()
+                .filter(|(_, record)| !record.body.dead)
+                .count()
+                + app.world.eggs.len(),
             pellets: counts.plant_count as usize + counts.meat_count as usize,
             preview_png: image.as_ref().and_then(|image| image.to_png_bytes().ok()),
             preview: image.map(|image| {
@@ -609,6 +616,14 @@ impl App {
     /// `SceneScreenShotHandler`: the whole simulation square from above, 400 x 400 (the camera's orthographic size is the simulation's).
     #[must_use]
     pub(crate) fn world_screenshot(&self) -> Option<crate::render::Image> {
+        self.world_screenshot_job().map(|job| job())
+    }
+
+    /// [`Self::world_screenshot`] in two halves: the scene is built now (it reads the world), the drawing is what the returned job does, on
+    /// whatever thread runs it (the autosave draws it on its own thread, so the frame does not wait for it).
+    pub(crate) fn world_screenshot_job(
+        &self,
+    ) -> Option<impl FnOnce() -> crate::render::Image + Send + 'static> {
         if self.world_away() {
             // The world is on the simulation thread: what the app holds is a husk.
             return None;
@@ -636,13 +651,15 @@ impl App {
             self.assets.as_ref(),
             None,
         );
-        let atlases: &[crate::assets::Atlas] = self
+        let atlases = self
             .assets
             .as_ref()
-            .map_or(&[], |assets| assets.atlases.as_slice());
-        Some(crate::render::render_scene(
-            &scene, &camera, PICTURE, PICTURE, 2, atlases,
-        ))
+            .map(|assets| std::sync::Arc::clone(&assets.atlases));
+        Some(move || {
+            let atlases: &[crate::assets::Atlas] =
+                atlases.as_ref().map_or(&[], |atlases| atlases.as_slice());
+            crate::render::render_scene(&scene, &camera, PICTURE, PICTURE, 2, atlases)
+        })
     }
 
     /// The `img.png` a save made now carries: the picture the open panel took, else a new one.

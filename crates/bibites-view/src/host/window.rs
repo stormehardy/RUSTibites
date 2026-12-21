@@ -333,6 +333,8 @@ pub(super) fn build_ui_frame(app: &App, themed: &ThemedUi, width: f32, height: f
 pub(super) struct UiFrameCacheKey {
     width: u32,
     height: u32,
+    /// SPEC-045 D1: `ui_scale_settings()` (automatic detection, resolution factor, UI scale).
+    scale: (bool, u32, u32),
     cursor_x: u32,
     cursor_y: u32,
     time_text: String,
@@ -433,6 +435,10 @@ pub(super) fn ui_frame_cache_key(
     Some(UiFrameCacheKey {
         width: width.to_bits(),
         height: height.to_bits(),
+        scale: {
+            let (automatic, resolution, scale) = ui::ui_scale_settings();
+            (automatic, resolution.to_bits(), scale.to_bits())
+        },
         cursor_x: app.cursor.x.to_bits(),
         cursor_y: app.cursor.y.to_bits(),
         time_text: time_keeper::time_panel_text(app.simulated_time(), &app.time_keeper),
@@ -653,6 +659,10 @@ pub(super) fn run_window(
         let mut app = App::new(loaded, Vec2::new(screen_width(), screen_height()), assets);
         eprintln!("{}", threads_line(&app.world));
         start_sim_thread_if_asked(&mut app, &args, themed.as_ref());
+        eprintln!(
+            "{}",
+            build_line(cfg!(debug_assertions), app.overlap_ticks, app.sim.is_some())
+        );
         use_game_storage(&mut app);
         app.source_scenario = args.input.clone().filter(|path| {
             path.extension()
@@ -668,6 +678,12 @@ pub(super) fn run_window(
         // The scene options of the screenshot path that make sense in a window too (the real-window captures compare with the headless ones).
         if args.select_first {
             app.select_first();
+        }
+        if args.follow_first
+            && app.select_first()
+            && let Some(id) = app.selected
+        {
+            app.select_bibite(id);
         }
         if args.show_targets {
             app.show_targets = true;
@@ -785,7 +801,12 @@ pub(super) fn run_window(
         if load_user_settings().flag("Fullscreen") {
             miniquad::window::set_fullscreen(true);
         }
+        let mut frame_clock = crate::pacing::FrameClock::default();
         loop {
+            // SPEC-051: every iteration (menus too) is timed on the monotonic clock, not on macroquad's wall-clock difference.
+            let lap_dt = frame_clock.lap() as f32;
+            // The text keys' presses of this frame, with the system's auto-repeat.
+            key_repeat::begin_frame();
             // The ticks of the last frame ran beside its drawing (`tick_overlap`): the world is home before anything reads it.
             app.join_overlapped_ticks();
             log_pool_switches(&mut app.world, &mut pool_switches_logged);
@@ -1012,12 +1033,12 @@ pub(super) fn run_window(
                 let live = !hosted;
                 let mut action = menu::MenuAction::None;
                 if live && state.color_picker_open() {
-                    while let Some(ch) = get_char_pressed() {
-                        if state.color_picker_type(ch) {
-                            menu_dirty = true;
-                        }
-                    }
-                    if is_key_pressed(KeyCode::Backspace) && state.color_picker_backspace() {
+                    let mut picker = menu_text::ColorPickerTarget {
+                        state,
+                        changed: false,
+                    };
+                    menu_text::apply_edits(&mut picker, &key_repeat::frame_edits(), false);
+                    if picker.changed {
                         menu_dirty = true;
                     }
                 }
@@ -1218,48 +1239,32 @@ pub(super) fn run_window(
                         state.editor_release();
                     }
                     if state.editor_typing() {
-                        while let Some(character) = get_char_pressed() {
-                            state.editor_type(character);
+                        let shift =
+                            is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
+                        let ctrl =
+                            is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl);
+                        // Every typed character and key repeat of the frame, in arrival order (SPEC-040, D2).
+                        if menu_repaint::editor_text_frame(
+                            state,
+                            &key_repeat::frame_edits(),
+                            shift,
+                            get_frame_time(),
+                        ) {
                             menu_dirty = true;
                         }
-                        if is_key_pressed(KeyCode::Backspace) {
-                            state.editor_backspace();
-                            menu_dirty = true;
-                        }
-                        if (is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::RightControl))
-                            && is_key_pressed(KeyCode::V)
-                        {
+                        if ctrl && is_key_pressed(KeyCode::V) {
                             if let Some(text) = miniquad::window::clipboard_get() {
                                 state.editor_paste(&text);
                                 menu_dirty = true;
                             }
                         }
-                        if state.editor_tick(get_frame_time()) {
+                        if ctrl && is_key_pressed(KeyCode::A) {
+                            state.editor_caret_key(
+                                Some(value_edit::CaretKey::SelectAll),
+                                false,
+                                shift,
+                            );
                             menu_dirty = true;
-                        }
-                        {
-                            use value_edit::CaretKey;
-                            let shift =
-                                is_key_down(KeyCode::LeftShift) || is_key_down(KeyCode::RightShift);
-                            let ctrl = is_key_down(KeyCode::LeftControl)
-                                || is_key_down(KeyCode::RightControl);
-                            let key = [
-                                (KeyCode::Left, CaretKey::Left),
-                                (KeyCode::Right, CaretKey::Right),
-                                (KeyCode::Home, CaretKey::Home),
-                                (KeyCode::End, CaretKey::End),
-                            ]
-                            .into_iter()
-                            .find(|(code, _)| is_key_pressed(*code))
-                            .map(|(_, key)| key)
-                            .or_else(|| {
-                                (ctrl && is_key_pressed(KeyCode::A)).then_some(CaretKey::SelectAll)
-                            });
-                            let delete = is_key_pressed(KeyCode::Delete);
-                            if key.is_some() || delete {
-                                state.editor_caret_key(key, delete, shift);
-                                menu_dirty = true;
-                            }
                         }
                         if is_key_pressed(KeyCode::Tab) {
                             state.editor_next_field();
@@ -1291,6 +1296,7 @@ pub(super) fn run_window(
                     }
                 }
                 if menu_dirty || menu_texture.is_none() {
+                    let build_started = std::time::Instant::now();
                     if let Some(themed) = themed.as_mut() {
                         (menu_texture, menu_tips) = match build_menu_texture(
                             state,
@@ -1303,6 +1309,7 @@ pub(super) fn run_window(
                             None => (None, Vec::new()),
                         };
                     }
+                    frame_log.note_menu_build(build_started.elapsed());
                     menu_dirty = false;
                 }
                 clear_background(BLACK);
@@ -1357,7 +1364,7 @@ pub(super) fn run_window(
                 next_frame().await;
                 continue;
             }
-            let frame_dt = get_frame_time();
+            let frame_dt = lap_dt;
             world_frames += 1;
             // The animated shaders (a radiation tower's area) run on the game's `Time.time`: the window's clock.
             render::set_effect_time(get_time() as f32);
@@ -1462,12 +1469,12 @@ pub(super) fn run_window(
                     overlay_dirty = true;
                 }
                 if state.color_picker_open() {
-                    while let Some(ch) = get_char_pressed() {
-                        if state.color_picker_type(ch) {
-                            overlay_dirty = true;
-                        }
-                    }
-                    if is_key_pressed(KeyCode::Backspace) && state.color_picker_backspace() {
+                    let mut picker = menu_text::ColorPickerTarget {
+                        state,
+                        changed: false,
+                    };
+                    menu_text::apply_edits(&mut picker, &key_repeat::frame_edits(), false);
+                    if picker.changed {
                         overlay_dirty = true;
                     }
                     if is_key_pressed(KeyCode::Escape) {
@@ -1724,8 +1731,12 @@ pub(super) fn run_window(
             let stepped = (app.sim_ticks.saturating_sub(ticks_before)
                 + u64::from(app.take_joined_ticks())) as f32;
             frame_log.ticks += stepped as u64;
+            frame_log.note_frame(frame_dt, stepped as u64);
             app.update_challenge(stepped * app.world.settings.fixed_dt());
             app.update_autosave(frame_dt, stepped * app.world.settings.fixed_dt());
+            if let Some(timing) = app.take_autosave_timing() {
+                frame_log.note_autosave(timing);
+            }
 
             // F12: write the current frame as a timestamped PNG (software path,
             // so the file matches the deterministic headless screenshot mode).
@@ -1765,6 +1776,7 @@ pub(super) fn run_window(
                 _ => None,
             };
             frame_log.ui += section.elapsed();
+            app.note_ui_time(section.elapsed().as_secs_f64());
             if ui_frame.is_some() {
                 app.dispatch_overlapped_ticks();
             }
@@ -1804,6 +1816,7 @@ pub(super) fn run_window(
                     }
                 }
                 if overlay_dirty || overlay_texture.is_none() {
+                    let build_started = std::time::Instant::now();
                     overlay_texture = build_menu_texture(
                         state,
                         themed,
@@ -1812,6 +1825,7 @@ pub(super) fn run_window(
                         &app.previews,
                     )
                     .map(|(texture, _)| texture);
+                    frame_log.note_menu_build(build_started.elapsed());
                     overlay_dirty = false;
                 }
                 if let Some(texture) = overlay_texture.as_ref() {
@@ -1852,7 +1866,15 @@ pub(super) fn run_window(
             app.join_overlapped_ticks();
             frame_log.join += section.elapsed();
             let (pellets, bibites) = app.frame_counts();
-            frame_log.report(app.drawn_scene(), pellets, bibites, &app.time_keeper);
+            let route = if app.sim.is_some() {
+                "sim-thread"
+            } else if app.overlap_ticks {
+                "overlap"
+            } else {
+                "loop"
+            };
+            frame_log.note_keys(key_repeat::frame_counts());
+            frame_log.report(app.drawn_scene(), pellets, bibites, &app.time_keeper, route);
         }
     });
 }
@@ -2077,6 +2099,25 @@ pub(super) fn threads_line(world: &bibites_core::world::World) -> String {
     }
 }
 
+/// The startup log line about the build and the way the frames run their ticks (SPEC-042): a `debug` build ticks several
+/// times slower than `release`, so a tester's `logs/last_run.log` must say which one measured. Reads nothing of the world.
+pub(super) fn build_line(debug: bool, overlap_ticks: bool, sim_thread: bool) -> String {
+    let profile = if debug {
+        "build: DEBUG (opt-level 1, debug assertions on) - WARNING: not for measuring or playing, tps is several times lower; \
+         use `cargo run --release -p bibites-view` (docs/PROFILING.md, \"Standard run\")"
+    } else {
+        "build: optimised (release or perf profile)"
+    };
+    let ticks = if sim_thread {
+        "ticks: simulation thread (--sim-thread)"
+    } else if overlap_ticks {
+        "ticks: overlapped with drawing"
+    } else {
+        "ticks: on the window's thread before drawing"
+    };
+    format!("{profile}; {ticks}")
+}
+
 /// The log line for a change of the way a world's ticks run (the world times them every way and keeps the fastest).
 pub(super) fn pool_switch_line(switch: &bibites_core::pool_tuner::PoolSwitch) -> String {
     format!(
@@ -2146,9 +2187,7 @@ pub(super) fn log_pool_switches(world: &mut bibites_core::world::World, logged: 
 pub(super) fn start_sim_thread_if_asked(app: &mut App, args: &Args, themed: Option<&ThemedUi>) {
     // The window's frames run their ticks beside the drawing (see `tick_overlap`).
     app.overlap_ticks = args.overlap_ticks;
-    if let Some(speed) = args.speed {
-        app.set_target_speed(speed);
-    }
+    apply_cli_time(app, args);
     if !args.sim_thread {
         return;
     }
@@ -2811,12 +2850,12 @@ fn read_input() -> FrameInput {
         // `GUIManager.Update`: Ctrl + C copies the target's species tag, Ctrl + V tags with it.
         copy_tag: is_key_down(KeyCode::LeftControl) && is_key_pressed(KeyCode::C),
         paste_tag: is_key_down(KeyCode::LeftControl) && is_key_pressed(KeyCode::V),
-        backspace: is_key_pressed(KeyCode::Backspace),
-        key_left: is_key_pressed(KeyCode::Left),
-        key_right: is_key_pressed(KeyCode::Right),
-        key_home: is_key_pressed(KeyCode::Home),
-        key_end: is_key_pressed(KeyCode::End),
-        key_delete: is_key_pressed(KeyCode::Delete),
+        backspace: key_repeat::key_pressed(KeyCode::Backspace),
+        key_left: key_repeat::key_pressed(KeyCode::Left),
+        key_right: key_repeat::key_pressed(KeyCode::Right),
+        key_home: key_repeat::key_pressed(KeyCode::Home),
+        key_end: key_repeat::key_pressed(KeyCode::End),
+        key_delete: key_repeat::key_pressed(KeyCode::Delete),
         select_all_key: is_key_down(KeyCode::LeftControl) && is_key_pressed(KeyCode::A),
         enter: is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter),
         middle_down: is_mouse_button_down(MouseButton::Middle),

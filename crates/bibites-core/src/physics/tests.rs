@@ -1062,6 +1062,67 @@ mod tests {
         }
     }
 
+    /// SPEC-037, stage 3: the arrays the steps keep between ticks hold nothing a step reads. A scratch that has stepped a big, crowded scene (so its
+    /// arrays are large and full) and then steps a small one gives, bit for bit, what a scratch that never stepped anything gives; on one thread and on the
+    /// pool, with one solver step per tick and with ten.
+    #[test]
+    fn kept_step_buffers_leave_no_trace_in_the_next_scene() {
+        fn scene(side: usize, first_tag: u64) -> Vec<PhysicsBody> {
+            let mut bodies = Vec::new();
+            for row in 0..side {
+                for column in 0..side {
+                    let at = Vec2::new(column as f32 * 1.7, row as f32 * 1.7);
+                    let tag = first_tag + (row * side + column) as u64;
+                    let mut body = circle_body(tag, at, 1.0, 1.0, LAYER_BIBITE);
+                    body.vel =
+                        Vec2::new(((tag * 7) % 5) as f32 - 2.0, ((tag * 3) % 5) as f32 - 2.0);
+                    bodies.push(body);
+                }
+            }
+            bodies
+        }
+        for (threads, fine_steps) in [(1, 1), (4, 1), (1, 10), (4, 10)] {
+            let config = PhysicsConfig {
+                fine_steps,
+                ..PhysicsConfig::default()
+            };
+            let set_up = |scratch: &mut PhysicsScratch| {
+                scratch.threads = threads;
+                scratch.min_bodies = 1;
+                scratch.min_broadphase = 1;
+                scratch.min_narrow_pairs = 1;
+                scratch.min_sort = 1;
+                scratch.min_island_bodies = 1;
+                scratch.min_island_constraints = 1;
+            };
+            let mut used = PhysicsScratch::new();
+            set_up(&mut used);
+            let mut crowd = scene(24, 1_000);
+            for _ in 0..6 {
+                step(&mut crowd, &config, 1.0 / 30.0, &mut used);
+            }
+            let mut fresh = PhysicsScratch::new();
+            set_up(&mut fresh);
+            let (mut after_crowd, mut untouched) = (scene(5, 1), scene(5, 1));
+            for tick in 0..20 {
+                step(&mut after_crowd, &config, 1.0 / 30.0, &mut used);
+                step(&mut untouched, &config, 1.0 / 30.0, &mut fresh);
+                for (a, b) in after_crowd.iter().zip(untouched.iter()) {
+                    assert_eq!(
+                        (a.pos, a.vel, a.rot, a.ang_vel),
+                        (b.pos, b.vel, b.rot, b.ang_vel),
+                        "threads {threads}, fine steps {fine_steps}, tick {tick}: body {} differs",
+                        a.tag
+                    );
+                }
+            }
+            assert!(
+                used.island_place.iter().all(|&place| place == u32::MAX),
+                "the map from bodies to places must be left empty"
+            );
+        }
+    }
+
     #[test]
     fn broadphase_contacts_match_brute_force() {
         let config = PhysicsConfig::default();
@@ -1305,6 +1366,170 @@ mod tests {
         step(&mut shuffled, &config, dt, &mut scrambled);
         step(&mut bodies.clone(), &config, dt, &mut scrambled);
         assert_eq!(x_order_of(&scrambled), sorted_by_hand);
+    }
+
+    /// SPEC-049 D3: every sweep is counted once, by how its x order was reached, and the counters do not change the order.
+    #[test]
+    fn x_order_counters_add_up_to_the_ticks() {
+        let config = PhysicsConfig::default();
+        let dt = 1.0 / 30.0;
+        let bodies = lattice(40, 30);
+        let mut counted = PhysicsScratch::new();
+        counted.sweep_only = true;
+        // Tick 1: nothing carried yet (from scratch). Tick 2: same bodies, repaired. Tick 3: one body less (carried through it).
+        step(&mut bodies.clone(), &config, dt, &mut counted);
+        step(&mut bodies.clone(), &config, dt, &mut counted);
+        let mut fewer = bodies.clone();
+        fewer.pop();
+        step(&mut fewer, &config, dt, &mut counted);
+        // Tick 4: the whole x order scrambled: the repair spends its budget.
+        let mut shuffled = fewer.clone();
+        for index in 0..shuffled.len() {
+            shuffled[index].pos.x = ((index * 7919) % shuffled.len()) as f32;
+        }
+        step(&mut shuffled, &config, dt, &mut counted);
+        // Tick 5: on the pool, far from the carried order (budget again).
+        counted.threads = 4;
+        counted.min_bodies = 1;
+        step(&mut bodies.clone(), &config, dt, &mut counted);
+        let order = counted.load.order;
+        assert_eq!(order.ticks(), 5, "{order:?}");
+        assert_eq!(order.repaired, 1, "{order:?}");
+        assert_eq!(order.carried_changed, 1, "{order:?}");
+        assert_eq!(order.scratch_changed, 1, "{order:?}");
+        assert_eq!(order.scratch_budget, 2, "{order:?}");
+        assert_eq!(order.pooled, 1, "{order:?}");
+        // The order itself is the one of the sorted bodies, counters or not.
+        let mut plain = PhysicsScratch::new();
+        plain.sweep_only = true;
+        plain.threads = 4;
+        plain.min_bodies = 1;
+        step(&mut bodies.clone(), &config, dt, &mut plain);
+        assert_eq!(x_order_of(&counted), x_order_of(&plain));
+    }
+
+    /// A small deterministic generator for the world sequences below.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    fn sequence_body(tag: u64, rng: &mut Lcg, coarse: bool) -> PhysicsBody {
+        let mut body = PhysicsBody::new_dynamic(tag, LAYER_PELLETS, 1.0, 1.0);
+        // `coarse` puts the starts on a few columns: many boxes start at exactly the same x.
+        let x = if coarse {
+            (rng.below(12) * 10) as f32
+        } else {
+            rng.below(4000) as f32 * 0.1
+        };
+        body.pos = Vec2::new(x, rng.below(400) as f32 * 0.1);
+        let _ = body.add_collider(Collider::solid(Shape::circle(1.0)));
+        body
+    }
+
+    /// SPEC-049 D1: through ticks where bodies enter at any index, leave, go inactive, lose their colliders, all go and come back in
+    /// a mass, the x order and the candidate pairs the carried order gives are the ones of sorting from scratch, serial and on the pool.
+    #[test]
+    fn carried_x_order_is_the_one_from_scratch_through_entries_and_exits() {
+        let config = PhysicsConfig::default();
+        let dt = 1.0 / 30.0;
+        for (threads, coarse) in [(0usize, false), (4, false), (0, true), (4, true)] {
+            let mut rng = Lcg(0x5EED_0000 + threads as u64);
+            let mut next_tag = 1u64;
+            let mut bodies: Vec<PhysicsBody> = Vec::new();
+            let mut carried = PhysicsScratch::new();
+            carried.sweep_only = true;
+            carried.threads = threads;
+            carried.min_bodies = 1;
+            let mut carried_ticks = 0u64;
+            for tick in 0..60 {
+                match tick {
+                    // Mass entry (more new bodies than old), a total clearing, then a mass entry again.
+                    0 | 31 => {
+                        for _ in 0..600 {
+                            bodies.push(sequence_body(next_tag, &mut rng, coarse));
+                            next_tag += 1;
+                        }
+                    }
+                    20 => {
+                        for _ in 0..1500 {
+                            let at = rng.below(bodies.len() + 1);
+                            bodies.insert(at, sequence_body(next_tag, &mut rng, coarse));
+                            next_tag += 1;
+                        }
+                    }
+                    30 => bodies.clear(),
+                    _ => {
+                        // A few leave, a few enter at random places, a few go inactive or lose their collider, the rest drift.
+                        for _ in 0..rng.below(12) {
+                            if !bodies.is_empty() {
+                                let at = rng.below(bodies.len());
+                                bodies.remove(at);
+                            }
+                        }
+                        for _ in 0..rng.below(12) {
+                            let at = rng.below(bodies.len() + 1);
+                            bodies.insert(at, sequence_body(next_tag, &mut rng, coarse));
+                            next_tag += 1;
+                        }
+                        for _ in 0..rng.below(4) {
+                            if !bodies.is_empty() {
+                                let at = rng.below(bodies.len());
+                                bodies[at].active = !bodies[at].active;
+                            }
+                        }
+                        if tick % 7 == 0 && !bodies.is_empty() {
+                            let at = rng.below(bodies.len());
+                            bodies[at] = PhysicsBody::new_static(next_tag, LAYER_PELLETS);
+                            next_tag += 1;
+                        }
+                        for body in bodies.iter_mut() {
+                            if rng.below(3) == 0 {
+                                body.pos.x += (rng.below(21) as f32 - 10.0) * 0.05;
+                            }
+                        }
+                    }
+                }
+                let mut a = bodies.clone();
+                let mut b = bodies.clone();
+                step(&mut a, &config, dt, &mut carried);
+                let mut fresh = PhysicsScratch::new();
+                fresh.sweep_only = true;
+                fresh.threads = threads;
+                fresh.min_bodies = 1;
+                step(&mut b, &config, dt, &mut fresh);
+                let label = format!("threads={threads} coarse={coarse} tick={tick}");
+                assert_eq!(x_order_of(&carried), x_order_of(&fresh), "{label}");
+                assert_eq!(carried.pairs, fresh.pairs, "{label}");
+                let bits = |bodies: &[PhysicsBody]| -> Vec<(u32, u32)> {
+                    bodies
+                        .iter()
+                        .map(|body| (body.pos.x.to_bits(), body.pos.y.to_bits()))
+                        .collect()
+                };
+                assert_eq!(bits(&a), bits(&b), "{label}");
+                carried_ticks = carried.load.order.ticks();
+            }
+            let order = carried.load.order;
+            // (the tick without any body never reaches the sweep)
+            assert_eq!(carried_ticks, 59, "{order:?}");
+            assert!(
+                order.carried_changed > 20,
+                "threads={threads}: the order was hardly ever carried through changes: {order:?}"
+            );
+            if threads > 0 {
+                assert_eq!(order.pooled, 59, "{order:?}");
+            }
+        }
     }
 
     /// A bibite holding a maze pellet (a plant of 423,000 u^2 has a collider of radius 364, and in the maze save, with plants at a mass density of 1e35, a mass past the largest
@@ -1922,6 +2147,144 @@ mod trigger_completeness_tests {
                 );
             }
             assert!(contacts > 0, "the world never produced a contact");
+        }
+    }
+
+    /// SPEC-042, stage 4b: one island of a thousand bodies among many small ones, with welds inside the big one (some between bodies that touch,
+    /// some between bodies that do not): the pool runs the heaviest islands first and puts their outputs back in the islands' order, and the
+    /// welds' pairs are checked against the island's own through `KnownPairs`. Bit for bit the serial step, with one solver step per tick and ten.
+    #[test]
+    fn a_big_island_with_welds_on_the_pool_equals_the_serial_step() {
+        fn scene() -> Vec<PhysicsBody> {
+            let mut bodies = Vec::new();
+            let mut state = 0xB16_u64;
+            // The pile: 32 x 32 circles of radius 5 packed 9 apart (every one touches its neighbours).
+            for row in 0..32 {
+                for column in 0..32 {
+                    let tag = bodies.len() as u64;
+                    let mut body = PhysicsBody::new_dynamic(tag, LAYER_BIBITE, 1.0, 2.0);
+                    body.pos = Vec2::new(column as f32 * 9.0, row as f32 * 9.0);
+                    body.vel = Vec2::new(lcg(&mut state) - 0.5, lcg(&mut state) - 0.5) * 20.0;
+                    body.add_collider(Collider::solid(Shape::circle(5.0)));
+                    bodies.push(body);
+                }
+            }
+            // Pairs far from the pile and from each other: small islands.
+            for index in 0..60 {
+                let base = Vec2::new(
+                    1_000.0 + (index % 10) as f32 * 60.0,
+                    (index / 10) as f32 * 60.0,
+                );
+                for offset in [Vec2::ZERO, Vec2::new(8.0, 0.0)] {
+                    let tag = bodies.len() as u64;
+                    let mut body = PhysicsBody::new_dynamic(tag, LAYER_BIBITE, 1.0, 2.0);
+                    body.pos = base + offset;
+                    body.vel = Vec2::new(lcg(&mut state) - 0.5, 0.0) * 10.0;
+                    body.add_collider(Collider::solid(Shape::circle(5.0)));
+                    bodies.push(body);
+                }
+            }
+            bodies
+        }
+        // Holders in the pile: each holds its right neighbour (touching) and the body two rows up (not touching).
+        let welds = |bodies: &[PhysicsBody]| -> Vec<WeldDef> {
+            let mut welds = Vec::new();
+            for holder in (0..32 * 30).step_by(37) {
+                for held in [holder + 1, holder + 64] {
+                    welds.push(WeldDef {
+                        holder: holder as u32,
+                        held: held as u32,
+                        anchor: bodies[held].pos - bodies[holder].pos,
+                        angle: 0.0,
+                        break_force: 0.0,
+                    });
+                }
+            }
+            welds
+        };
+        for fine_steps in [1, 10] {
+            let config = PhysicsConfig {
+                fine_steps,
+                ..PhysicsConfig::default()
+            };
+            let (mut serial_bodies, mut pooled_bodies) = (scene(), scene());
+            let mut serial = PhysicsScratch::new();
+            let mut pooled = PhysicsScratch::new();
+            pooled.threads = 4;
+            pooled.min_bodies = 1;
+            pooled.min_broadphase = 1;
+            pooled.min_narrow_pairs = 1;
+            pooled.min_sort = 1;
+            pooled.min_island_bodies = 1;
+            pooled.min_island_constraints = 1;
+            let mut biggest = 0;
+            for round in 0..5 {
+                for weld in welds(&serial_bodies) {
+                    serial.add_weld(weld);
+                }
+                for weld in welds(&pooled_bodies) {
+                    pooled.add_weld(weld);
+                }
+                step(&mut serial_bodies, &config, 1.0 / 30.0, &mut serial);
+                step(&mut pooled_bodies, &config, 1.0 / 30.0, &mut pooled);
+                biggest = biggest.max(serial.load.largest_island);
+                assert!(
+                    outcome(&serial_bodies, &serial) == outcome(&pooled_bodies, &pooled),
+                    "fine steps {fine_steps}, round {round}: the pooled step differs from the serial one"
+                );
+            }
+            assert!(
+                biggest >= 500,
+                "fine steps {fine_steps}: the pile made no big island ({biggest})"
+            );
+        }
+    }
+
+    /// SPEC-048 D3: the stages that split `solve` (setup, islands, merge) are timed when the islands run, and they add up to at most the
+    /// whole stage.
+    #[test]
+    fn the_solve_stage_is_split_into_setup_islands_and_merge() {
+        use crate::sim::Stage;
+        for (threads, fine_steps) in [(1, 1), (1, 10), (4, 10)] {
+            let mut bodies = build_world(600, 1200, 220.0);
+            let config = PhysicsConfig {
+                fine_steps,
+                ..PhysicsConfig::default()
+            };
+            let mut scratch = PhysicsScratch::new();
+            scratch.threads = threads;
+            scratch.min_island_bodies = 1;
+            scratch.min_island_constraints = 1;
+            for _ in 0..4 {
+                // (A weld puts the one-step solver in island mode too.)
+                scratch.add_weld(WeldDef {
+                    holder: 0,
+                    held: 1,
+                    anchor: bodies[1].pos - bodies[0].pos,
+                    angle: 0.0,
+                    break_force: 0.0,
+                });
+                step(&mut bodies, &config, 1.0 / 30.0, &mut scratch);
+            }
+            let nanos = scratch.clock.nanos;
+            let parts = [
+                Stage::PhysSolveSetup,
+                Stage::PhysSolveIslands,
+                Stage::PhysSolveMerge,
+            ];
+            let mut total = 0u64;
+            for part in parts {
+                assert!(
+                    nanos[part as usize] > 0,
+                    "threads {threads}, fine steps {fine_steps}: {} was not timed",
+                    part.name()
+                );
+                total += nanos[part as usize];
+            }
+            assert!(
+                total <= nanos[Stage::PhysSolve as usize],
+                "threads {threads}, fine steps {fine_steps}: the parts of solve add up to more than it"
+            );
         }
     }
 

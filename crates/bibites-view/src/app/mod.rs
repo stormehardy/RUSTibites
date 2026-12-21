@@ -9,9 +9,11 @@
 pub mod autopanner;
 pub mod importer;
 pub mod machine_calibration;
+pub mod pacing;
 pub mod selection;
 pub mod sim_thread;
 pub mod tick_overlap;
+pub mod tick_probe;
 pub mod time_format;
 pub mod time_keeper;
 pub mod user_settings;
@@ -26,7 +28,7 @@ use bibites_core::genome::{Gene, Genome, GenomeMeta, N_GENES};
 use bibites_core::ids::{BibiteId, SpeciesId};
 use bibites_core::math::Vec2;
 use bibites_core::settings::{GrowthAtSpawn, SimSettings, Tagging};
-use bibites_core::world::{ScenarioData, TemplateSource, World};
+use bibites_core::world::{ScenarioData, SlowMotionMode, TemplateSource, World};
 use bibites_io::storage::StoragePaths;
 
 mod animator_actions;
@@ -832,13 +834,13 @@ impl SelectionPanel {
             // With the world's clock: the picture digests by the simulated time that passed, as the game's does.
             stomach_info: Some(crate::internals::StomachInfo {
                 sim_time: world.clock.time_secs(),
-                ..crate::internals::stomach_info_of(record)
+                ..crate::internals::stomach_info_of(record, &world.settings)
             }),
             organs: Some(crate::biology_popups::organ_info_of(
                 record,
                 &world.settings,
             )),
-            energy_flow: record.energy_flow_rate(),
+            energy_flow: record.energy_flow_rate(&world.settings),
             dead: record.body.dead,
             maturity: record.growth.maturity(&record.growth_genes),
             age_hours: record.clock.time_alive / 3600.0,
@@ -1554,7 +1556,7 @@ impl UndoStack {
 }
 
 /// The species tag is cut to this many characters when pasted (`systemCopyBuffer.Substring(0, 100)`).
-const TAG_MAX_CHARS: usize = 100;
+const TAG_MAX_CHARS: usize = crate::text_field::TAG_MAX_CHARS;
 
 /// The rows of the fallback Load browser whose zip metadata (version, population, time) is read; the others only have their file's facts.
 const SAVE_BROWSER_ROWS: usize = 12;
@@ -1623,6 +1625,11 @@ pub struct App {
     /// Which fraction of [`App::speed`] the simulation runs at (`engineTimeScale / targetTimeScale`, 1 unless the minimum-FPS
     /// governor slowed it down; see [`crate::time_keeper::min_fps_scale`]).
     pub engine_fraction: f32,
+    /// What a tick does below 1x (SPEC-035): the Simulation page's "Vanilla Slow Motion" check box, or `--slow-motion`. Handed to the
+    /// world with the engine speed before every frame's ticks.
+    pub slow_motion: SlowMotionMode,
+    /// `--slow-motion`: the mode the command line named, which the check box does not change for the rest of the launch.
+    pub slow_motion_cli: Option<SlowMotionMode>,
     /// Seconds the ticks of the last [`App::advance`] took (the frame pacing's measure of what the rest of a frame costs).
     last_tick_secs: f64,
     /// What a tick costs, averaged over the recent ones (the pacing's expectation of the next).
@@ -1651,11 +1658,24 @@ pub struct App {
     /// How long the drawing and the wait for the display take beside the ticks (an average over the recent frames, seconds): the ticks may run that long
     /// without holding the frame up. A big window on a modest graphics card makes it long, and the ticks' room must not stay a frame of the minimum FPS.
     overlap_hidden: f64,
+    /// Frames in a row whose drawing time was left out of `overlap_hidden` as a stall (SPEC-044).
+    overlap_stalled_run: u32,
+    /// The real time (`wall_time` scale) at which the batch of ticks now on the helper began, to count each of its ticks when it ran (SPEC-044).
+    overlap_started_wall: f64,
+    /// What the recent frames took: the debt a frame may leave is bounded by it (SPEC-044).
+    frame_pace: pacing::FramePace,
+    /// `wall_time` of the last count of the simulation thread's ticks: they are spread over the time since.
+    worker_counted_at: f64,
     /// Seconds the frames of the current measurement of the frame rate waited for ticks that outlasted the drawing, and the batches of ticks of the window.
     overlap_wait_secs: f64,
     overlap_batches: u32,
     /// `wall_time` at which the current measurement of the frame rate began.
     govern_since: f64,
+    /// Seconds the batches of ticks of the current measurement of the frame rate spent running (SPEC-042 etapa 4): the minimum-FPS rule cuts the time scale
+    /// only when they, and not the rest of the frame, kept the frames under the minimum; see [`App::frame_rate_for_governor`].
+    overlap_tick_secs: f64,
+    /// Seconds of this frame's UI work done before its ticks were handed to the helper (the ticks' room does not lose them).
+    ui_before_dispatch: f64,
     /// Tests: the drawing and the display of every frame take this many seconds beside the ticks (a model machine, with `model_tick_secs`).
     #[cfg(test)]
     model_beside_secs: Option<f64>,
@@ -1669,6 +1689,8 @@ pub struct App {
     snapshot: Option<std::sync::Arc<crate::sim_thread::Snapshot>>,
     /// Ticks of the simulation thread that have been counted.
     sim_ticks_seen: u64,
+    /// Steps (`FixedUpdate`s) of the simulation thread that the time panel has counted (more than the ticks in the game's slow motion).
+    sim_steps_seen: u64,
     /// Ticks the world ran on the simulation thread that the auto-panner has not made its steps for yet.
     autopan_owed: u64,
     /// The next frame needs the world (an autosave is due).
@@ -1787,6 +1809,9 @@ pub struct App {
     pub open_zone_editor_on_select: bool,
     /// The zone whose name line is being typed into and the text so far (`TextLineHandle`).
     pub zone_name_edit: Option<(usize, String)>,
+    /// The default-bibite row whose custom tag field has the focus (`StringFieldHandle`: each
+    /// keystroke writes the row's tag).
+    pub spawn_tag_edit: Option<u16>,
     /// The settings animator editor's state: the creator panel (`SettingsChangerCreator`), the picked and dragged points, the graphs' frames.
     pub animator: crate::animator_session::Session,
     /// The edit field a slider row opened (`SettingSlider.OpenEditPanel`); the keyboard hotkeys are
@@ -2039,6 +2064,9 @@ pub struct App {
     panel_pause: Option<bool>,
     /// Seconds accumulated towards the next autosave.
     autosave_progress: f32,
+    /// SPEC-036 (`RUSTIBITES_LOG_FRAMES`): seconds the last autosave spent on the window thread in `to_contents` and in `save_picture`,
+    /// until the frame log takes them.
+    autosave_timing: Option<(f64, f64)>,
     /// The write of the autosave in progress (it runs on its own thread): sends the message to show when it is done.
     autosave_result: Option<std::sync::mpsc::Receiver<String>>,
     /// Previous cursor position while the right button pans the camera.
@@ -2186,6 +2214,8 @@ fn densest_bibite(world: &World) -> Vec2 {
 }
 
 mod core;
+#[cfg(test)]
+pub(crate) use core::inspector_wheel_zone;
 #[cfg_attr(test, allow(unused_imports))]
 pub(crate) use core::open_folder_in_os;
 mod sim_editors;
@@ -2206,3 +2236,6 @@ mod sprite_renderer_tests;
 
 #[cfg(test)]
 mod simulation_thread_tests;
+
+#[cfg(test)]
+mod tick_probe_tests;

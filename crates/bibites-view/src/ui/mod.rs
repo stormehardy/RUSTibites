@@ -16,6 +16,9 @@
 //! The game art is user-supplied and not part of the MIT repo; when
 //! `tools/ui/ui_atlas.json` is absent the caller keeps the old built-in HUD.
 
+pub mod canvas_anchor;
+#[cfg(test)]
+mod canvas_audit_tests;
 pub mod dropdown;
 pub mod error_popup;
 pub mod kerning;
@@ -493,8 +496,8 @@ pub enum MenuCommand {
     LoadSelected,
     /// Toggle "include autosaves" in the Load Game panel.
     ToggleAutosaves,
-    /// Import a save, bibite or template by dropping its file onto the window.
-    ImportFiles,
+    /// "Open Saves Folder" in the Load Game panel (`LoadGamePanel.OpenSaveFolder`): the folder of the saves in the file manager.
+    OpenSavesFolder,
     /// Ask to delete the selected save (the game shows a confirmation).
     DeleteSave,
     /// Answer the delete confirmation.
@@ -580,6 +583,8 @@ pub enum MenuCommand {
     EditorAnswer(bool),
     /// Scenario editor save form: focus the name (0) or description (1) field.
     EditorFocus(u8),
+    /// Scenario editor save form: the refresh of the preview picture (`ScenarioSaver.RefreshToScreenshot`, the `ResetToPreview` button).
+    EditorRefreshPreview,
     /// Scenario editor: the `+` button of list `.0` (0 zones, 1 zone groups, 2 default bibites,
     /// 3 animators).
     EditorAdd(u8),
@@ -746,6 +751,9 @@ pub enum UiAction {
     /// The name line of zone `.0` in the world's Zones list (`TextLineHandle.OpenEditSection`):
     /// type a new name.
     ZoneNameEdit(u16),
+    /// The custom tag field of default-bibite row `.0` (`BibiteSettingsHandle.customTagField`, a
+    /// `StringFieldHandle`): typing writes the row's tag.
+    BibiteTagEdit(u16),
     /// Scenario editor material block: pressed on the slider of field `.1` of material `.0`
     /// (track x range, reference px).
     MaterialSlide(u8, u8, u16, u16),

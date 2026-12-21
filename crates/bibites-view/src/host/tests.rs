@@ -61,6 +61,28 @@ fn the_startup_line_and_the_switch_line_tell_how_the_ticks_run() {
 }
 
 #[test]
+fn the_build_line_names_the_profile_warns_on_debug_and_tells_the_tick_mode() {
+    let debug = build_line(true, true, false);
+    assert!(
+        debug.contains("DEBUG") && debug.contains("WARNING"),
+        "{debug}"
+    );
+    assert!(debug.contains("--release") && debug.contains("overlapped with drawing"));
+    let fast = build_line(false, false, false);
+    assert!(
+        fast.starts_with("build: optimised") && !fast.contains("WARNING"),
+        "{fast}"
+    );
+    assert!(fast.contains("window's thread"));
+    assert!(build_line(false, true, true).contains("simulation thread"));
+    // What this very binary says is what it was built as.
+    assert_eq!(
+        build_line(cfg!(debug_assertions), false, false).contains("DEBUG"),
+        cfg!(debug_assertions)
+    );
+}
+
+#[test]
 fn ui_first_click_routes_to_hud_action_and_suppresses_simulation() {
     use bibites_core::math::Vec2 as CoreVec2;
     let loaded = LoadedWorld::load(None, 12_345, 4, 1).expect("fallback world");
@@ -1222,4 +1244,51 @@ fn load_native_sprite_manifest_resolves_against_ui_root() {
         "exit_icon alias must be registered even when CWD != ui.root"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// SPEC-035 D6: `--slow-motion constant|vanilla` is parsed, and it wins over the check box of the Simulation page for the whole launch.
+#[test]
+fn slow_motion_comes_from_the_check_box_unless_the_command_line_names_it() {
+    let parse =
+        |value: &str| parse_args(["--slow-motion".to_owned(), value.to_owned()].into_iter());
+    assert_eq!(
+        parse("vanilla").expect("vanilla").slow_motion,
+        Some(SlowMotionMode::Vanilla)
+    );
+    assert_eq!(
+        parse("Constant").expect("constant").slow_motion,
+        Some(SlowMotionMode::Constant)
+    );
+    assert!(parse("fast").is_err());
+    assert_eq!(
+        parse_args(std::iter::empty()).expect("default").slow_motion,
+        None
+    );
+
+    let dir = std::env::temp_dir().join(format!("rustibites-slowmotion-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let mut settings = user_settings::UserSettings::load(Some(dir.join("s.json")));
+    let index = user_settings::index_of(crate::settings_pages::LABEL_VANILLA_SLOW_MOTION)
+        .expect("the setting");
+    let mut app = App::new(
+        LoadedWorld::load(None, 9_040, 8, 1).expect("world"),
+        Vec2::new(800.0, 600.0),
+        None,
+    );
+    apply_user_settings(&mut app, &settings);
+    assert_eq!(app.slow_motion, SlowMotionMode::Constant, "off by default");
+    settings.toggle(index);
+    apply_user_settings(&mut app, &settings);
+    assert_eq!(app.slow_motion, SlowMotionMode::Vanilla);
+    let args = parse("constant").expect("constant");
+    apply_cli_time(&mut app, &args);
+    assert_eq!(app.slow_motion, SlowMotionMode::Constant);
+    apply_user_settings(&mut app, &settings);
+    assert_eq!(
+        app.slow_motion,
+        SlowMotionMode::Constant,
+        "the command line wins for the whole launch"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

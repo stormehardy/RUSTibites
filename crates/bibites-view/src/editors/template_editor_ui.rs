@@ -15,6 +15,7 @@ use crate::gene_analysis::{gene_format, gene_info};
 use crate::species_panel::Drawer;
 use crate::template_editor::TemplateEditor;
 use crate::tooltip::{Tip, TipRect};
+use crate::ui::canvas_anchor::CanvasAnchor;
 use crate::ui::{Rgba, UiAction, UiAssets, UiDraw, UiFrame, UiId};
 
 /// The two tabs (`genesTab`, `brainTab`).
@@ -232,10 +233,28 @@ pub fn row_genes() -> &'static [usize; N_GENES] {
     })
 }
 
-/// The most the list scrolls.
+/// How much taller than the capture's 1080 the editor's canvas is in a `width` x `height` window (the editor hangs from the canvas's top, so a
+/// small interface scale or a tall window leaves this much under it): the list and the right column grow down by it (SPEC-043 D6).
 #[must_use]
-pub fn max_scroll_rows() -> usize {
-    N_GENES - VISIBLE_ROWS
+pub fn extra_height(width: f32, height: f32) -> f32 {
+    (place(width, height).canvas.y - crate::ui_layout::CAPTURE_CANVAS[1]).max(0.0)
+}
+
+/// The rows that show at once in a `width` x `height` window: the sixteen of the capture, and one more for each row's height the list grew.
+#[must_use]
+pub fn visible_rows(width: f32, height: f32) -> usize {
+    (VISIBLE_ROWS + (extra_height(width, height) / ROW_H).floor() as usize).min(N_GENES)
+}
+
+/// The most the list scrolls in a `width` x `height` window.
+#[must_use]
+pub fn max_scroll_rows(width: f32, height: f32) -> usize {
+    N_GENES - visible_rows(width, height)
+}
+
+/// `rect` (`x, y, w, h`, reference px) grown down by `grow`.
+fn taller(rect: [f32; 4], grow: f32) -> [f32; 4] {
+    [rect[0], rect[1], rect[2], rect[3] + grow]
 }
 
 /// The slider's value at `cursor_x` (reference px) on the track `x0..x1` of gene `gene` (`Slider.UpdateDrag`, whole range, linear).
@@ -299,10 +318,14 @@ pub fn draw(
     let Some(session) = app.bibite_editor.as_ref() else {
         return;
     };
-    // The same scale the pointer paths convert with (`UiFrame::scaler`), so a slider drag lands where the slider is drawn.
-    let s = UiFrame::scaler(width, height);
-    let d = Drawer::new(s, ui, metrics, app.cursor);
-    // The panel blocks the world; its background is the prefab's dark blue.
+    // The editor hangs from the middle of the canvas's top (SPEC-039, D2: the prefab's `BibiteEditor` is not in the capture) at the scale that
+    // fits the 1920 x 1080 it is laid out in; the pointer paths convert with the same [`place`], so a slider drag lands where the slider is drawn.
+    let place = place(width, height);
+    let s = place.s;
+    // The drawer's pointer is in the editor's own (unmoved) space, for the hover tests.
+    let at_cursor = Vec2::new(app.cursor.x - place.shift.x * s, app.cursor.y);
+    let d = Drawer::new(s, ui, metrics, at_cursor);
+    // The panel blocks the world and fills the whole window; its background is the prefab's dark blue.
     frame.hit(
         HIT_BASE,
         Vec2::ZERO,
@@ -310,6 +333,7 @@ pub fn draw(
         UiAction::Consume,
     );
     frame.rect(Vec2::ZERO, Vec2::new(width, height), BACKGROUND);
+    let (draws, hits, tips) = (frame.draws.len(), frame.hits.len(), frame.tips.len());
     // "Bibite Editor": 70 pt, centred.
     let title_px = 70.0 * s;
     let title_width = d.measure("Bibite Editor", title_px, true);
@@ -320,11 +344,26 @@ pub fn draw(
         WHITE,
     );
     buttons(frame, &d, session);
+    // A canvas taller than the capture's: the list and the right column reach down to its bottom (the Brain tab keeps the capture's canvas).
+    let grow = extra_height(width, height);
     match session.view.tab {
-        Tab::Genes => genes_tab(frame, &d, app, session),
+        Tab::Genes => genes_tab(frame, &d, app, session, (width, height)),
         Tab::Brain => crate::brain_editor_ui::draw(frame, &d, app, session),
     }
-    right_column(frame, &d, app, session);
+    right_column(frame, &d, app, session, grow);
+    // What was laid out at the capture's place goes where the anchor has it (nothing at the capture's canvas).
+    let by = place.shift.x * s;
+    frame.translate_from(draws, hits, by, 0.0);
+    for tip in frame.tips.iter_mut().skip(tips) {
+        tip.pos.x += by;
+    }
+}
+
+/// Where the editor sits in a `width` x `height` window: hung from the middle of the canvas's top, at the scale that fits the capture's 1920 x 1080
+/// (SPEC-039). The drawing and every pointer path (sliders, the Brain tab's canvas) read it from here.
+#[must_use]
+pub fn place(width: f32, height: f32) -> CanvasAnchor {
+    CanvasAnchor::fitted(width, height, 0.5, 0.0)
 }
 
 /// The buttons along the top.
@@ -370,12 +409,30 @@ fn buttons(frame: &mut UiFrame, d: &Drawer<'_>, session: &EditorSession) {
 }
 
 /// The Genes tab: the panel and the visible rows, the scroll bar.
-fn genes_tab(frame: &mut UiFrame, d: &Drawer<'_>, app: &App, session: &EditorSession) {
+fn genes_tab(
+    frame: &mut UiFrame,
+    d: &Drawer<'_>,
+    app: &App,
+    session: &EditorSession,
+    (width, height): (f32, f32),
+) {
     let view = &session.view;
-    d.slice(frame, "gray_panel", 10.0, 1.0 / 0.5, LIST, WHITE);
+    let grow = extra_height(width, height);
+    let (visible, max_scroll) = (visible_rows(width, height), max_scroll_rows(width, height));
+    // (A window made taller since the last scroll shows the end of the list.)
+    let scroll_rows = view.scroll_rows.min(max_scroll);
+    d.slice(
+        frame,
+        "gray_panel",
+        10.0,
+        1.0 / 0.5,
+        taller(LIST, grow),
+        WHITE,
+    );
     let rows = row_genes();
-    for slot in 0..VISIBLE_ROWS {
-        let row = view.scroll_rows + slot;
+    let scroll = taller(SCROLL, grow);
+    for slot in 0..visible {
+        let row = scroll_rows + slot;
         if row >= N_GENES {
             break;
         }
@@ -390,29 +447,33 @@ fn genes_tab(frame: &mut UiFrame, d: &Drawer<'_>, app: &App, session: &EditorSes
     }
     // The scroll bar (`Scrollbar Vertical`): the track, the handle in proportion; pressing the track pages.
     frame.rect(
-        d.at(SCROLL[0], SCROLL[1]),
-        d.at(SCROLL[2], SCROLL[3]),
+        d.at(scroll[0], scroll[1]),
+        d.at(scroll[2], scroll[3]),
         [82, 82, 82, 255],
     );
-    let share = VISIBLE_ROWS as f32 / N_GENES as f32;
-    let handle_h = SCROLL[3] * share;
-    let travel = SCROLL[3] - handle_h;
-    let along = view.scroll_rows as f32 / max_scroll_rows() as f32;
-    let handle_y = SCROLL[1] + travel * along;
+    let share = visible as f32 / N_GENES as f32;
+    let handle_h = scroll[3] * share;
+    let travel = scroll[3] - handle_h;
+    let along = if max_scroll == 0 {
+        0.0
+    } else {
+        scroll_rows as f32 / max_scroll as f32
+    };
+    let handle_y = scroll[1] + travel * along;
     d.slice(
         frame,
         "scroll",
         3.0,
         1.0,
-        [SCROLL[0], handle_y, SCROLL[2], handle_h],
+        [scroll[0], handle_y, scroll[2], handle_h],
         WHITE,
     );
-    let above = [SCROLL[0], SCROLL[1], SCROLL[2], handle_y - SCROLL[1]];
+    let above = [scroll[0], scroll[1], scroll[2], handle_y - scroll[1]];
     let below = [
-        SCROLL[0],
+        scroll[0],
         handle_y + handle_h,
-        SCROLL[2],
-        SCROLL[1] + SCROLL[3] - handle_y - handle_h,
+        scroll[2],
+        scroll[1] + scroll[3] - handle_y - handle_h,
     ];
     for (offset, rect, up) in [(0, above, true), (1, below, false)] {
         if rect[3] > 0.0 {
@@ -556,7 +617,13 @@ fn gene_row(
 }
 
 /// The right column: the preview's frame, the name with its warnings, the description.
-fn right_column(frame: &mut UiFrame, d: &Drawer<'_>, app: &App, session: &EditorSession) {
+fn right_column(
+    frame: &mut UiFrame,
+    d: &Drawer<'_>,
+    app: &App,
+    session: &EditorSession,
+    grow: f32,
+) {
     let (model, view) = (&session.model, &session.view);
     d.slice(frame, "gray_panel", 10.0, 1.0 / 0.5, PREVIEW_FRAME, WHITE);
     frame.rect(
@@ -584,7 +651,14 @@ fn right_column(frame: &mut UiFrame, d: &Drawer<'_>, app: &App, session: &Editor
         d.at(INFO_BUTTON[2], INFO_BUTTON[3]),
         UiAction::Editor(EditorAction::Info),
     );
-    d.slice(frame, "gray_panel", 10.0, 1.0 / 0.5, BODY_FRAME, WHITE);
+    d.slice(
+        frame,
+        "gray_panel",
+        10.0,
+        1.0 / 0.5,
+        taller(BODY_FRAME, grow),
+        WHITE,
+    );
     if view.info_open {
         stats_panel(frame, d, model);
         return;
@@ -636,7 +710,7 @@ fn right_column(frame: &mut UiFrame, d: &Drawer<'_>, app: &App, session: &Editor
     text_field(
         frame,
         d,
-        DESC_FIELD,
+        taller(DESC_FIELD, grow),
         &model.description,
         view,
         TextField::Description,
@@ -645,7 +719,7 @@ fn right_column(frame: &mut UiFrame, d: &Drawer<'_>, app: &App, session: &Editor
     if !view.status.is_empty() {
         frame.text(
             view.status.clone(),
-            Vec2::new(1388.0 * d.s, 1044.0 * d.s),
+            Vec2::new(1388.0 * d.s, (1044.0 + grow) * d.s),
             18.0 * d.s,
             WHITE,
         );
@@ -992,7 +1066,7 @@ mod tests {
         }
         assert_eq!(
             app.bibite_editor.as_ref().unwrap().view.scroll_rows,
-            max_scroll_rows()
+            max_scroll_rows(1920.0, 1080.0)
         );
         let shown = texts(&frame_of(&app));
         assert!(
@@ -1003,7 +1077,7 @@ mod tests {
         app.apply_ui_actions(&[UiAction::Editor(EditorAction::Page(true))]);
         assert_eq!(
             app.bibite_editor.as_ref().unwrap().view.scroll_rows,
-            max_scroll_rows() - VISIBLE_ROWS
+            max_scroll_rows(1920.0, 1080.0) - VISIBLE_ROWS
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1669,6 +1743,47 @@ mod tests {
 
     #[test]
     fn the_list_scrolls_by_the_rows_that_do_not_show() {
-        assert_eq!(max_scroll_rows(), 19);
+        assert_eq!(max_scroll_rows(1920.0, 1080.0), 19);
+    }
+
+    /// SPEC-043 T7: at interface scale 0.5 in a maximized window the editor's canvas is twice the capture's height: the list shows all the
+    /// genes but one (a row of scrolling left), the panels reach the window's bottom, and a scroll kept from a shorter window shows the end.
+    #[test]
+    fn a_taller_canvas_fills_the_editor_down_to_the_bottom() {
+        let (mut app, dir) = app_with_editor("tall");
+        crate::ui::set_ui_scale_settings(true, 1.0, 0.5);
+        let (width, height) = (1920.0, 1009.0);
+        let grow = extra_height(width, height);
+        assert!(grow > 1000.0, "{grow}");
+        assert_eq!(visible_rows(width, height), N_GENES - 1);
+        assert_eq!(max_scroll_rows(width, height), 1);
+        app.bibite_editor.as_mut().unwrap().view.scroll_rows = 10;
+        let mut frame = UiFrame::new(1.0);
+        draw(&mut frame, &app, &UiAssets::empty(), None, width, height);
+        crate::ui::set_ui_scale_settings(true, 1.0, 1.0);
+        let shown = texts(&frame);
+        for label in ["Green Color", "Fat Storage Deadband", "Description:"] {
+            assert!(shown.contains(&label.to_owned()), "{label}: {shown:?}");
+        }
+        let s = place(width, height).s;
+        let description = frame
+            .actions
+            .iter()
+            .find(|(_, action)| {
+                *action == UiAction::Editor(EditorAction::Focus(TextField::Description))
+            })
+            .map(|(id, _)| *id)
+            .expect("the description field");
+        let bottom = frame
+            .hits
+            .iter()
+            .filter(|(id, ..)| *id == description)
+            .map(|(_, pos, size)| pos.y + size.y)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            bottom > height - 60.0 * s,
+            "the description ends at {bottom}, the window at {height}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

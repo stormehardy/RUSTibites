@@ -1296,6 +1296,8 @@ fn a_panels_close_button_does_not_deselect_the_target() {
 #[test]
 fn a_selected_egg_hands_the_selection_to_its_newborn() {
     let mut app = App::new(synthetic(61, 6), Vec2::new(1280.0, 800.0), None);
+    // The model frames are the ordinary ones: they owe all of their time (SPEC-044 bounds only the frames far above the usual).
+    app.frame_pace.adopt(0.25);
     let parent = app.world.live_bibite_ids()[0];
     assert_eq!(app.world.lay_egg_once(parent), 1);
     let egg = app.world.eggs.ids().next().expect("an egg");
@@ -1319,6 +1321,8 @@ fn a_selected_egg_hands_the_selection_to_its_newborn() {
 #[test]
 fn an_aborted_egg_just_ends_the_selection() {
     let mut app = App::new(synthetic(62, 6), Vec2::new(1280.0, 800.0), None);
+    // The model frames are the ordinary ones: they owe all of their time (SPEC-044 bounds only the frames far above the usual).
+    app.frame_pace.adopt(0.25);
     let parent = app.world.live_bibite_ids()[0];
     assert_eq!(app.world.lay_egg_once(parent), 1);
     let egg = app.world.eggs.ids().next().expect("an egg");
@@ -1443,6 +1447,7 @@ fn the_biology_panel_has_its_stomach_pop_up_and_a_flow_that_adds_up() {
     assert!(!popup_shows(&app, on_stomach));
     // The flow is `EnergyFlowRate`: what the stomach and the fat give, less what the body spends, through the metabolic efficiency.
     let id = app.selected.expect("selected");
+    let settings = app.world.settings.clone();
     let record = app.world.bibites.get_mut(id).expect("the bibite");
     record.body.movement_cost = 2.5;
     record.body.metabolism = 0.4;
@@ -1450,7 +1455,10 @@ fn the_biology_panel_has_its_stomach_pop_up_and_a_flow_that_adds_up() {
     record.fat.last_energy_sustain_rate = 0.25;
     record.body.dead = false;
     let efficiency = record.body.params.metabolic_efficiency;
-    let expected = record.stomach.energy_gain_rate() + 1.5
+    let expected = record.stomach.energy_gain_rate(
+        &bibites_core::body::organ_material(&settings.materials.plant),
+        &bibites_core::body::organ_material(&settings.materials.meat),
+    ) + 1.5
         - (0.25
             + record.growth.growth_cost_rate
             + record.body.healing_rate_energy_cost
@@ -1459,10 +1467,10 @@ fn the_biology_panel_has_its_stomach_pop_up_and_a_flow_that_adds_up() {
             + record.derived.brain_upkeep
             + record.egg_layer.energy_consumption)
             / efficiency;
-    assert!((record.energy_flow_rate() - expected).abs() < 1e-5);
+    assert!((record.energy_flow_rate(&settings) - expected).abs() < 1e-5);
     // A corpse only pays the fat upkeep and its metabolism.
     record.body.dead = true;
-    assert!((record.energy_flow_rate() - (-(0.25 + 0.4) / efficiency)).abs() < 1e-5);
+    assert!((record.energy_flow_rate(&settings) - (-(0.25 + 0.4) / efficiency)).abs() < 1e-5);
 }
 
 #[test]
@@ -1483,13 +1491,52 @@ fn the_stomach_picture_is_told_when_the_selected_bibite_is_dead() {
     let mut app = App::new(synthetic(66, 6), Vec2::new(1920.0, 1080.0), None);
     assert!(app.select_first());
     let id = app.selected.expect("selected");
+    let settings = app.world.settings.clone();
     let record = app.world.bibites.get_mut(id).expect("the bibite");
     record.body.dead = false;
-    assert!(!crate::internals::stomach_info_of(record).dead);
+    assert!(!crate::internals::stomach_info_of(record, &settings).dead);
     record.body.dead = true;
-    assert!(crate::internals::stomach_info_of(record).dead);
+    assert!(crate::internals::stomach_info_of(record, &settings).dead);
     let panel = crate::app::SelectionPanel::collect(&app.world, id).expect("the selection panel");
     assert!(panel.dead && panel.stomach_info.as_ref().is_some_and(|info| info.dead));
+}
+
+#[test]
+fn the_stomach_picture_reads_the_live_material_densities() {
+    // SPEC-056 E (`StomachContent.energyGainRate`, `BiologyPanel.cs:376`): the panel reads the live material.
+    let mut app = App::new(synthetic(68, 6), Vec2::new(1920.0, 1080.0), None);
+    assert!(app.select_first());
+    let id = app.selected.expect("selected");
+    let mut settings = app.world.settings.clone();
+    let plant = bibites_core::body::organ_material(&settings.materials.plant);
+    let meat = bibites_core::body::organ_material(&settings.materials.meat);
+    let record = app.world.bibites.get_mut(id).expect("the bibite");
+    record.body.dead = false;
+    record.stomach.add_matter(
+        bibites_core::organs::StomachMaterial::Meat,
+        6.0,
+        &plant,
+        &meat,
+    );
+    let _ = record.stomach.update(1.0 / 30.0, 0.5, 1.0, &plant, &meat);
+    let meat_item = |settings: &bibites_core::settings::SimSettings| {
+        crate::internals::stomach_info_of(record, settings)
+            .items
+            .into_iter()
+            .find(|item| item.material == bibites_core::organs::StomachMaterial::Meat)
+            .expect("meat in the stomach")
+    };
+    let base = meat_item(&settings);
+    assert!(base.energy_gain() > 0.0);
+    settings.materials.meat.energy_density *= 2.0;
+    settings.materials.meat.mass_density *= 3.0;
+    let changed = meat_item(&settings);
+    assert_eq!(
+        changed.energy_density,
+        settings.materials.meat.energy_density
+    );
+    assert_eq!(changed.mass_density, settings.materials.meat.mass_density);
+    assert!(changed.energy_gain() > base.energy_gain());
 }
 
 #[test]
@@ -1551,9 +1598,9 @@ fn the_flow_details_pop_up_lists_the_ten_rates_the_panel_feeds_its_sliders() {
     let total: f32 = info.energy_flows.iter().sum();
     let pheromones = info.energy_flows[4];
     assert!(
-        (total - pheromones - record.energy_flow_rate()).abs() < 1e-4,
+        (total - pheromones - record.energy_flow_rate(&app.world.settings)).abs() < 1e-4,
         "{total} {pheromones} {}",
-        record.energy_flow_rate()
+        record.energy_flow_rate(&app.world.settings)
     );
     // A corpse shows only the metabolism and the fat upkeep.
     {
@@ -2073,6 +2120,8 @@ fn the_right_button_deselects_the_target() {
 #[test]
 fn a_hotkey_pick_ends_with_its_death_but_a_click_pick_lingers_as_a_corpse() {
     let mut app = App::new(synthetic(64, 6), Vec2::new(1280.0, 800.0), None);
+    // The model frames are the ordinary ones: they owe all of their time (SPEC-044 bounds only the frames far above the usual).
+    app.frame_pace.adopt(0.05);
     app.handle_input(&FrameInput {
         select_random_bibite: true,
         dt: 0.016,
@@ -3252,6 +3301,14 @@ fn the_tag_field_takes_typing_confirms_with_enter_and_blocks_hotkeys() {
     });
     assert_eq!(app.selected, Some(id));
     assert_eq!(app.tag_edit.as_deref(), Some("wolf"));
+    // Space typed into the field is text, not a pause.
+    let paused = app.paused;
+    app.handle_input(&FrameInput {
+        toggle_pause: true,
+        dt: 0.016,
+        ..FrameInput::default()
+    });
+    assert_eq!(app.paused, paused);
     app.handle_input(&FrameInput {
         backspace: true,
         dt: 0.016,
@@ -3807,6 +3864,78 @@ fn the_worlds_default_bibites_can_be_added_edited_and_deleted() {
     assert!(!app.world.bibite_spawns.is_empty());
     app.apply_ui_actions(&[UiAction::Invoke(crate::ui::ControlCommand::Confirm)]);
     assert!(app.world.bibite_spawns.is_empty());
+}
+
+/// SPEC-038 D2: the custom tag field of a default bibite in the world's Bibite tab
+/// (`StringFieldHandle`: each keystroke writes the row's tag).
+#[test]
+fn spawner_custom_tag_is_editable() {
+    use bibites_core::settings::{BibiteSpawn, Tagging};
+    let mut app = App::new(synthetic(95, 2), Vec2::new(1280.0, 800.0), None);
+    let rows = vec![
+        BibiteSpawn {
+            tagging: Tagging::CustomTagging,
+            tag: "ab".to_owned(),
+            ..BibiteSpawn::game_defaults()
+        },
+        BibiteSpawn::game_defaults(),
+    ];
+    app.world.set_bibite_spawns(rows).expect("valid rows");
+    let frame = |app: &mut App, input: FrameInput| {
+        app.handle_input(&FrameInput { dt: 0.016, ..input });
+    };
+    let tag = |app: &App| app.world.bibite_spawns[0].tag.clone();
+    // A row without custom tagging has no tag field.
+    app.apply_ui_actions(&[UiAction::BibiteTagEdit(1)]);
+    assert_eq!(app.spawn_tag_edit, None);
+    // A click focuses the field; typing, Left and Backspace write the tag at once.
+    app.apply_ui_actions(&[UiAction::BibiteTagEdit(0)]);
+    assert_eq!(app.spawn_tag_edit, Some(0));
+    app.typed = "c".to_owned();
+    frame(&mut app, FrameInput::default());
+    assert_eq!(tag(&app), "abc");
+    frame(
+        &mut app,
+        FrameInput {
+            key_left: true,
+            ..FrameInput::default()
+        },
+    );
+    frame(
+        &mut app,
+        FrameInput {
+            backspace: true,
+            ..FrameInput::default()
+        },
+    );
+    assert_eq!(tag(&app), "ac");
+    // Typing in the field is not a hotkey: Space does not pause.
+    let paused = app.paused;
+    app.typed = " ".to_owned();
+    frame(
+        &mut app,
+        FrameInput {
+            toggle_pause: true,
+            ..FrameInput::default()
+        },
+    );
+    assert_eq!(app.paused, paused);
+    assert_eq!(tag(&app), "a c");
+    // Enter only takes the focus off: the tag stays.
+    frame(
+        &mut app,
+        FrameInput {
+            enter: true,
+            ..FrameInput::default()
+        },
+    );
+    assert_eq!(app.spawn_tag_edit, None);
+    assert_eq!(tag(&app), "a c");
+    // A press elsewhere takes the focus off too.
+    app.apply_ui_actions(&[UiAction::BibiteTagEdit(0)]);
+    app.apply_ui_actions(&[UiAction::Consume]);
+    assert_eq!(app.spawn_tag_edit, None);
+    assert_eq!(tag(&app), "a c");
 }
 
 #[test]
@@ -5250,7 +5379,7 @@ fn the_camera_locked_on_a_bibite_ends_every_frame_where_the_bibite_is_after_the_
         assert_eq!(
             app.sim_ticks,
             ticks + 1,
-            "a frame as long as a tick runs one tick"
+            "a frame as long as a tick runs one tick",
         );
         let after = app.world.bibites.get(id).expect("alive").pos;
         moved += usize::from(after != before);
@@ -5771,6 +5900,8 @@ fn press_k() -> FrameInput {
 #[test]
 fn k_makes_the_autopanner_the_target_and_the_camera_follows_it_while_the_world_runs() {
     let mut app = App::new(synthetic(153, 4), Vec2::new(1280.0, 800.0), None);
+    // The model frames are the ordinary ones: they owe all of their time (SPEC-044 bounds only the frames far above the usual).
+    app.frame_pace.adopt(0.2);
     assert!(
         app.autopan.pos == Vec2::ZERO,
         "the object starts at the origin"

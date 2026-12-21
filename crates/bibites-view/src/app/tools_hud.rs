@@ -555,6 +555,43 @@ impl App {
         }
     }
 
+    /// Typing into a default bibite's custom tag field (`StringFieldHandle`: `onValueChanged`
+    /// writes the setting at each keystroke); Enter only takes the focus off it.
+    pub(super) fn edit_spawn_tag(&mut self, input: &FrameInput) {
+        let Some(index) = self.spawn_tag_edit else {
+            return;
+        };
+        let Some(row) = self.world.bibite_spawns.get(usize::from(index)) else {
+            self.spawn_tag_edit = None;
+            return;
+        };
+        if row.tagging != bibites_core::settings::Tagging::CustomTagging {
+            self.spawn_tag_edit = None;
+            return;
+        }
+        let mut typed = std::mem::take(&mut self.typed);
+        if input.paste_tag {
+            typed.push_str(&self.clipboard_in.take().unwrap_or_default());
+        }
+        let keys = self.edit_keys(input);
+        if self.edit_caret_owner != 3 {
+            self.edit_caret_owner = 3;
+            self.edit_caret = crate::text_field::Caret::at_end(&row.tag);
+        }
+        if let Some(row) = self.world.bibite_spawns.get_mut(usize::from(index)) {
+            crate::text_field::edit(
+                &mut row.tag,
+                &mut self.edit_caret,
+                &typed,
+                TAG_MAX_CHARS,
+                keys,
+            );
+        }
+        if input.enter {
+            self.spawn_tag_edit = None;
+        }
+    }
+
     /// Typing into a zone's name field: characters and Backspace edit it, Ctrl + V pastes, Enter
     /// submits (`TextLineHandle.FieldSubmit`: the zone is renamed at once).
     pub(super) fn edit_zone_name(&mut self, input: &FrameInput) {
@@ -1010,7 +1047,10 @@ impl App {
     pub(super) fn edit_species_tag(&mut self, input: &FrameInput) {
         let mut typed = std::mem::take(&mut self.typed);
         if self.tag_edit.is_none() {
-            self.edit_caret_owner = 0;
+            // Only its own caret: the other fields typed this frame keep theirs.
+            if self.edit_caret_owner == 2 {
+                self.edit_caret_owner = 0;
+            }
             return;
         }
         if input.paste_tag {
@@ -1355,6 +1395,10 @@ impl App {
         if self.editor_brain_escape() {
             return;
         }
+        // Escape takes the focus off a default bibite's tag field (what was typed stays).
+        if self.spawn_tag_edit.take().is_some() {
+            return;
+        }
         // Escape closes a zone's name field without renaming it (`TextLineHandle.editField`).
         if self.zone_name_edit.take().is_some() {
             return;
@@ -1563,19 +1607,37 @@ impl App {
         if self.storage.ensure_layout().is_err() {
             return;
         }
+        let started = std::time::Instant::now();
         let mut contents = self.world.to_contents();
+        let to_contents_secs = started.elapsed().as_secs_f64();
         contents.scene.version = GAME_VERSION.to_owned();
         if contents.scene.name.trim().is_empty() {
             contents.scene.name = "RUSTibites viewer".to_owned();
         }
-        // An autosave carries the picture too (`SaveSystem` makes it for every save).
-        contents.img_png = self.save_picture();
+        // An autosave carries the picture too (`SaveSystem` makes it for every save). The open Save panel's picture is taken as it is;
+        // otherwise only the scene is built here (it reads the world) and the drawing and the PNG go to the autosave's thread.
+        let started = std::time::Instant::now();
+        let ready_picture = self
+            .save_panel
+            .as_ref()
+            .and_then(|panel| panel.preview_png.clone());
+        let picture_job = if ready_picture.is_some() {
+            None
+        } else {
+            self.world_screenshot_job()
+        };
+        contents.img_png = ready_picture;
+        // What runs on the window thread: what a frame loses to it is what `RUSTIBITES_LOG_FRAMES` reports (SPEC-036).
+        self.autosave_timing = Some((to_contents_secs, started.elapsed().as_secs_f64()));
         let browser = bibites_io::storage::SaveBrowser::new(self.storage.clone());
         let stamp = autosave_timestamp();
         // Serialising and compressing a world with tens of thousands of pellets takes seconds: it happens on a thread of its
         // own, from a copy of the world's contents, so that the window does not freeze.
         let (sender, receiver) = std::sync::mpsc::channel();
         let write = move || {
+            if let Some(job) = picture_job {
+                contents.img_png = job().to_png_bytes().ok();
+            }
             let message = match browser.autosave_file(&stamp, &contents, schedule) {
                 Ok(path) => format!("autosaved {}", path.display()),
                 Err(error) => format!("autosave failed: {error}"),
@@ -1589,6 +1651,11 @@ impl App {
             Ok(_) => self.autosave_result = Some(receiver),
             Err(error) => self.last_action = format!("autosave failed: {error}"),
         }
+    }
+
+    /// SPEC-036: the seconds the autosave that just started spent in `to_contents` and in `save_picture` on the window thread (taken once).
+    pub fn take_autosave_timing(&mut self) -> Option<(f64, f64)> {
+        self.autosave_timing.take()
     }
 
     /// Whether the write of an autosave is still running (the tests wait for it).

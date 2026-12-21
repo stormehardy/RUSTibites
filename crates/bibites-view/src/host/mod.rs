@@ -3,8 +3,13 @@
 mod button_guard;
 mod cli;
 mod headless;
+mod key_repeat;
+mod menu_repaint;
+mod menu_text;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ui_scale_tests;
 mod window;
 
 pub use headless::load_native_sprite_manifest;
@@ -21,6 +26,7 @@ use std::sync::Arc;
 
 use bibites_core::brain::Output as BrainOutput;
 use bibites_core::math::Vec2;
+use bibites_core::world::SlowMotionMode;
 use macroquad::miniquad;
 use macroquad::prelude::*;
 
@@ -39,6 +45,14 @@ const DEFAULT_SEED: u64 = 12_345;
 /// `RUSTIBITES_LOG_FRAMES=1`: once a second the window prints where its CPU time goes (the means over that second, in
 /// milliseconds per frame): the simulation steps (`advance`), the scene build, the scene's draw calls, the UI, and the wait in
 /// `next_frame` (presenting the frame and waiting for the display).
+///
+/// SPEC-036 adds what a tick-rate burst needs: the longest frame of the second (its length and the ticks it ran), the frame that ran the
+/// most ticks (and its length), the route the ticks take (`loop`, `overlap` or `sim-thread`), and, when an autosave started, the seconds
+/// `to_contents` and `save_picture` held the window thread.
+///
+/// SPEC-046 adds, for the thread that ticks and for the window's, the CPU and the kind of core (P/E) it runs on and its clock, and, for the
+/// ticker, its ticks and ms per tick, the way the pool tuner runs them and what each way costs, and the cost of each phase of a tick
+/// (`app::tick_probe`). Nothing here changes the pace of the ticks.
 struct FrameLog {
     pub(super) enabled: bool,
     pub(super) since: std::time::Instant,
@@ -51,12 +65,31 @@ struct FrameLog {
     pub(super) present: std::time::Duration,
     /// Waiting for the ticks that ran beside the drawing (they took longer than the drawing and the wait for the display).
     pub(super) join: std::time::Duration,
+    /// The longest frame of the second (seconds) and the ticks counted in it.
+    pub(super) longest_frame: f64,
+    pub(super) longest_frame_ticks: u64,
+    /// The frame with the most ticks of the second, and its length (seconds).
+    pub(super) busiest_frame_ticks: u64,
+    pub(super) busiest_frame: f64,
+    /// Autosaves that started in the second: how many, and the longest `to_contents` and `save_picture` (seconds).
+    pub(super) autosaves: u32,
+    pub(super) to_contents_max: f64,
+    pub(super) save_picture_max: f64,
+    /// Menu textures rebuilt in the second (`build_menu_texture`), and the time they took.
+    pub(super) menu_builds: u32,
+    pub(super) menu_build: std::time::Duration,
+    /// Text-key events the system sent in the second (first presses and auto-repeats), and how many of them reached a field (one per key per frame).
+    pub(super) key_events: u32,
+    pub(super) key_applied: u32,
 }
 
 impl FrameLog {
     fn from_env() -> Self {
+        let enabled = std::env::var("RUSTIBITES_LOG_FRAMES").is_ok_and(|value| value != "0");
+        // SPEC-046: the routes that tick time their batches for this log only while it is on.
+        app::tick_probe::set_enabled(enabled);
         Self {
-            enabled: std::env::var("RUSTIBITES_LOG_FRAMES").is_ok_and(|value| value != "0"),
+            enabled,
             since: std::time::Instant::now(),
             frames: 0,
             ticks: 0,
@@ -66,7 +99,56 @@ impl FrameLog {
             ui: std::time::Duration::ZERO,
             present: std::time::Duration::ZERO,
             join: std::time::Duration::ZERO,
+            longest_frame: 0.0,
+            longest_frame_ticks: 0,
+            busiest_frame_ticks: 0,
+            busiest_frame: 0.0,
+            autosaves: 0,
+            to_contents_max: 0.0,
+            save_picture_max: 0.0,
+            menu_builds: 0,
+            menu_build: std::time::Duration::ZERO,
+            key_events: 0,
+            key_applied: 0,
         }
+    }
+
+    /// Notes one rebuilt menu texture and what it cost.
+    fn note_menu_build(&mut self, took: std::time::Duration) {
+        self.menu_builds += 1;
+        self.menu_build += took;
+    }
+
+    /// Notes the text keys of this frame (events from the system, presses the fields saw).
+    fn note_keys(&mut self, (events, applied): (u32, u32)) {
+        self.key_events += events;
+        self.key_applied += applied;
+    }
+
+    /// Notes one frame: its length (`get_frame_time`, the clock the viewer's time keeper runs on) and the ticks counted in it.
+    fn note_frame(&mut self, frame_dt: f32, ticks: u64) {
+        if !self.enabled {
+            return;
+        }
+        let frame = f64::from(frame_dt);
+        if frame > self.longest_frame {
+            self.longest_frame = frame;
+            self.longest_frame_ticks = ticks;
+        }
+        if ticks > self.busiest_frame_ticks {
+            self.busiest_frame_ticks = ticks;
+            self.busiest_frame = frame;
+        }
+    }
+
+    /// Notes the seconds an autosave that just started spent on the window thread.
+    fn note_autosave(&mut self, (to_contents, save_picture): (f64, f64)) {
+        if !self.enabled {
+            return;
+        }
+        self.autosaves += 1;
+        self.to_contents_max = self.to_contents_max.max(to_contents);
+        self.save_picture_max = self.save_picture_max.max(save_picture);
     }
 
     /// Prints and resets the means when a second has passed.
@@ -76,6 +158,7 @@ impl FrameLog {
         pellets: usize,
         bibites: usize,
         keeper: &time_keeper::TimeKeeper,
+        route: &str,
     ) {
         if !self.enabled {
             return;
@@ -98,10 +181,25 @@ impl FrameLog {
                 last_atlas = Some(sprite.atlas);
             }
         }
+        let autosave = if self.autosaves == 0 {
+            String::new()
+        } else {
+            format!(
+                " | autosave x{}: to_contents {:.1} ms, save_picture {:.1} ms (window thread)",
+                self.autosaves,
+                self.to_contents_max * 1000.0,
+                self.save_picture_max * 1000.0,
+            )
+        };
         let primitives = scene.primitives.len();
         let dots = scene.dots.len();
+        // SPEC-046: where the ticker and the window run, what the tuner does, and where a tick's time goes.
+        let ticker = app::tick_probe::fields(
+            app::tick_probe::drain().as_ref(),
+            bibites_sysprobe::current_place(),
+        );
         eprintln!(
-            "frame log: {:.1} fps over {} frames | ms/frame: advance {:.2} ({:.1} ticks/frame), scene {:.2}, draw scene {:.2}, ui {:.2}, present {:.2}, join {:.2} | {primitives} primitives ({atlas_switches} atlas switches) + {dots} dots, {pellets} pellets, {bibites} bibites | time panel: {:.0} fps / {:.0} tps / sim-real x{:.2} (counted here: {:.1} ticks/s)",
+            "frame log: {:.1} fps over {} frames | ms/frame: advance {:.2} ({:.1} ticks/frame), scene {:.2}, draw scene {:.2}, ui {:.2}, present {:.2}, join {:.2} | {primitives} primitives ({atlas_switches} atlas switches) + {dots} dots, {pellets} pellets, {bibites} bibites | time panel: {:.0} fps / {:.0} tps / sim-real x{:.2} (counted here: {:.1} ticks/s) | route {route}: longest frame {:.1} ms ({} ticks), busiest frame {} ticks ({:.1} ms){autosave} | menu rebuilds {} ({:.2} ms total), text keys {} from the system / {} applied | {ticker}",
             frames / elapsed.as_secs_f64(),
             self.frames,
             ms(self.advance),
@@ -115,6 +213,14 @@ impl FrameLog {
             keeper.tps(),
             keeper.sim_seconds_per_second(),
             self.ticks as f64 / elapsed.as_secs_f64(),
+            self.longest_frame * 1000.0,
+            self.longest_frame_ticks,
+            self.busiest_frame_ticks,
+            self.busiest_frame * 1000.0,
+            self.menu_builds,
+            self.menu_build.as_secs_f64() * 1000.0,
+            self.key_events,
+            self.key_applied,
         );
         *self = Self {
             enabled: true,
@@ -192,6 +298,8 @@ struct Args {
     pub(super) ui_background: Option<PathBuf>,
     /// Select the first living bibite before a screenshot (UI verification).
     pub(super) select_first: bool,
+    /// Select the first living bibite and follow it with the camera, as a click on it does (SPEC-047: tps with a followed bibite, window only).
+    pub(super) follow_first: bool,
     /// Start paused (the window's captures then show a still world).
     pub(super) paused: bool,
     /// Switch "Show Targets" on (the target labels of the selected bibite's field of view; UI verification).
@@ -318,6 +426,8 @@ struct Args {
     pub(super) overlap_ticks: bool,
     /// The time speed the window starts at (`--speed X`, the slider's target).
     pub(super) speed: Option<f32>,
+    /// `--slow-motion constant|vanilla` (SPEC-035): what a tick does below 1x for the whole launch, whatever the Simulation page says.
+    pub(super) slow_motion: Option<SlowMotionMode>,
     /// Force the game-style title menu (also the default for an argument-less
     /// interactive window).
     pub(super) menu: bool,
@@ -363,6 +473,7 @@ impl Default for Args {
             time_load_list: false,
             ui_background: None,
             select_first: false,
+            follow_first: false,
             paused: false,
             show_targets: false,
             select_tool: false,
@@ -421,6 +532,7 @@ impl Default for Args {
             sim_thread: std::env::var("RUSTIBITES_SIM_THREAD").is_ok_and(|value| value != "0"),
             overlap_ticks: std::env::var("RUSTIBITES_OVERLAP").map_or(true, |value| value != "0"),
             speed: None,
+            slow_motion: None,
             menu: false,
             no_menu: false,
             saves_dir: None,
@@ -438,6 +550,10 @@ pub fn run_main() {
 }
 
 fn run() -> Result<(), String> {
+    // SPEC-051: the pool that runs the ticks' parallel work asks for fast cores like the thread that hands it the batches.
+    bibites_core::world::install_global_pool(|| {
+        let _ = bibites_sysprobe::prefer_fast_cores();
+    });
     // Read the installed game's preferences (registry) while the assets load.
     bibites_io::prefs::GamePrefs::prefetch();
     // The title menu's gallery shows the unlocks of this port too.
@@ -637,8 +753,28 @@ fn apply_stored_toggles(app: &mut App) {
         .map_or(500_000, |period| period.clamp(1, 100_000_000));
 }
 
+/// The command line's time options: `--speed X` (the slider's target) and `--slow-motion` (SPEC-035 D6: it wins over the Simulation page's check box
+/// for the whole launch).
+fn apply_cli_time(app: &mut App, args: &Args) {
+    if let Some(speed) = args.speed {
+        app.set_target_speed(speed);
+    }
+    if let Some(mode) = args.slow_motion {
+        app.slow_motion_cli = Some(mode);
+        app.slow_motion = mode;
+    }
+}
+
 fn apply_user_settings(app: &mut App, settings: &user_settings::UserSettings) {
     app.tps_defaults = settings.tps_defaults();
+    // SPEC-035 D6: the Simulation page's check box, unless `--slow-motion` named the mode for this launch.
+    app.slow_motion = app.slow_motion_cli.unwrap_or(
+        if settings.flag(settings_pages::LABEL_VANILLA_SLOW_MOTION) {
+            SlowMotionMode::Vanilla
+        } else {
+            SlowMotionMode::Constant
+        },
+    );
     machine_calibration::calibrator().set_use(settings.flag(machine_calibration::LABEL_USE));
     ui::set_ui_scale_settings(
         settings.flag("Automatically Detect Screen Resolution"),

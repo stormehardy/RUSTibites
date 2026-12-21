@@ -749,7 +749,7 @@ fn the_load_lists_autosaves_box_does_not_cover_the_import_button() {
         let scale = frame.scale;
         let (Some((toggle, size)), Some((button, _))) = (
             hit_of(&frame, UiAction::Menu(MenuCommand::ToggleAutosaves)),
-            hit_of(&frame, UiAction::Menu(MenuCommand::ImportFiles)),
+            hit_of(&frame, UiAction::Menu(MenuCommand::OpenSavesFolder)),
         ) else {
             problems.push(format!(
                 "{width} x {height}: the check box or the import button has no click area"
@@ -2090,6 +2090,71 @@ fn the_worlds_animation_tab_offers_the_creator_the_cards_and_the_graph() {
             ze::ANIM_POINT_TIME
         ))
     ));
+}
+
+/// SPEC-038 D (SPEC-034 regression): on canvases that are not 16:9 the settings panel is moved by `dyn_panel_offset` and the `PointEditor` of the animator's
+/// initial node (`x = 0`, the left edge of the plot) must still fall inside the panel as it is drawn: its time and value fields are on screen and between the
+/// panel's edges, not behind the frame.
+#[test]
+fn point_editor_stays_inside_shifted_panel_on_wide_and_tall_canvases() {
+    use crate::zone_editor as ze;
+    let native = workspace_path("assets/game/ui_runtime_native.json.gz");
+    let Some(atlas) = UiAssets::discover()
+        .ok()
+        .flatten()
+        .filter(|_| native.is_file())
+    else {
+        eprintln!("skipping: the native runtime dump or the UI atlas is absent");
+        return;
+    };
+    let Ok(runtime) = RuntimeUi::load_native(&native) else {
+        eprintln!("skipping: the native runtime dump could not be loaded");
+        return;
+    };
+    let loaded = crate::app::LoadedWorld::load(None, 12_345, 4, 1).expect("synthetic world");
+    let mut app = App::new(loaded, Vec2::new(1280.0, 800.0), None);
+    app.refresh_overlay(0.0);
+    app.panels.open(PanelKind::WorldDynamics);
+    app.dyn_panel.tab = 4;
+    app.apply_ui_actions(&[UiAction::Invoke(ControlCommand::OpenAnimatorCreator)]);
+    app.apply_ui_actions(&[UiAction::Invoke(ControlCommand::SubmitAnimatorCreator)]);
+    assert_eq!(app.world.settings_changers.len(), 1, "the animator exists");
+    // The initial node (slot 0) is the one at `x = 0`, on the plot's left edge.
+    app.animator.point = Some((0, 0));
+    let reference = ze::animator_ref(0);
+    for (width, height) in [(2560.0_f32, 1080.0_f32), (1920.0, 1200.0), (1440.0, 810.0)] {
+        let frame = runtime.build_frame(&app, &atlas, width, height);
+        let scale = UiFrame::scaler(width, height);
+        let dx = dyn_panel_offset(Vec2::new(width / scale, height / scale));
+        let [px0, py0, px1, _] = crate::dyn_panel::PANEL;
+        for field in [ze::ANIM_POINT_TIME, ze::ANIM_POINT_VALUE] {
+            let wanted = UiAction::DynEditValue(crate::dyn_panel::FieldRef::Zone(reference, field));
+            let id = frame
+                .actions
+                .iter()
+                .find(|(_, action)| *action == wanted)
+                .map(|(id, _)| *id)
+                .unwrap_or_else(|| panic!("{width}x{height}: no field {field} in the PointEditor"));
+            let (_, pos, size) = *frame
+                .hits
+                .iter()
+                .find(|(hit, _, _)| *hit == id)
+                .expect("the field's click area");
+            let (left, right) = (pos.x / scale, (pos.x + size.x) / scale);
+            assert!(
+                left >= px0 + dx - 0.5 && right <= px1 + dx + 0.5,
+                "{width}x{height}: the field {field} spans {left}..{right} outside the panel {}..{}",
+                px0 + dx,
+                px1 + dx
+            );
+            assert!(
+                pos.y / scale >= py0 && (pos.y + size.y) <= height + 0.5,
+                "{width}x{height}: the field {field} is at y {}..{} on a canvas {height} px high",
+                pos.y,
+                pos.y + size.y
+            );
+        }
+    }
 }
 
 /// The report "I can't create a settings animator", frame by frame the way the window runs it: a click is a press on one frame and the release on a LATER
@@ -5491,6 +5556,7 @@ fn saver_form_wraps_long_description_within_box() {
         name: "3 micro-lands",
         description: long_desc,
         focus: 0,
+        caret: crate::text_field::Caret::at_end("3 micro-lands"),
         problem: None,
         exists: true,
         picture: None,
@@ -5552,6 +5618,7 @@ fn saver_form_hides_reset_to_preview_when_refresh_is_none() {
             name: "test",
             description: "short",
             focus: 0,
+            caret: crate::text_field::Caret::at_end("test"),
             problem: None,
             exists: false,
             picture: None,
@@ -5616,6 +5683,7 @@ fn saver_form_aligns_preview_pixels_inside_frame_at_ui_scales() {
             name: "test",
             description: "short",
             focus: 0,
+            caret: crate::text_field::Caret::at_end("test"),
             problem: None,
             exists: false,
             picture: Some(std::sync::Arc::clone(&picture)),
@@ -5749,4 +5817,168 @@ fn color_picker_swatch_tints_fill_node_without_orange_residual() {
         !has_unavailable,
         "Unavailable(4) should be gone for ColorDisplay"
     );
+}
+
+/// SPEC-043 T7: at interface scale 0.5 in a maximized window the scenario editor's zones stay in the preview's frame (`BackGround/Zones`), the
+/// estimation lines sit under it, and changing the interface scale rebuilds the editor (its cached frame is in window px).
+#[test]
+fn the_scenario_editor_preview_holds_at_half_interface_scale() {
+    let native = workspace_path("assets/game/ui_runtime_native.json.gz");
+    let Ok(runtime) = RuntimeUi::load_native(&native) else {
+        eprintln!("skipping: the native runtime dump is absent");
+        return;
+    };
+    let Ok(Some(mut ui)) = UiAssets::discover() else {
+        eprintln!("skipping: UI assets are absent");
+        return;
+    };
+    let _ = crate::load_native_sprite_manifest(&mut ui);
+    let mut menu = crate::menu::MenuState::blank_save_form_for_test(std::path::Path::new("x"));
+    menu.menu_command(crate::ui::MenuCommand::EditorAnswer(false));
+    // A zone wider than the world: it fills the zones' square edge to edge and no further.
+    menu.editor_add_for_capture(0);
+    let zone = &mut menu
+        .editor_mut_for_test()
+        .expect("the editor")
+        .scenario
+        .zones[0];
+    zone.radius_is_relative = true;
+    zone.radius_relative = 3.0;
+    let mut problems = Vec::new();
+    let mut scales = Vec::new();
+    for (ui_scale, w, h) in [
+        (1.0_f32, 1920.0_f32, 1080.0_f32),
+        (0.5, 1920.0, 1009.0),
+        (0.5, 2560.0, 1369.0),
+        (1.0, 1920.0, 1009.0),
+    ] {
+        crate::ui::set_ui_scale_settings(true, 1.0, ui_scale);
+        let frame = runtime
+            .build_menu_view_frame(&menu, &ui, w, h, None)
+            .expect("the editor frame");
+        let scale = frame.scale;
+        scales.push(scale);
+        let canvas = Vec2::new(w / scale, h / scale);
+        let reflow = runtime.editor_reflow(canvas);
+        let [x0, y0, x1, y1] = reflow.zones_square().map(|v| v * scale);
+        for draw in &frame.draws {
+            if let UiDraw::Pixels { pos, size, .. } = draw
+                && (pos.x < x0 - 1.0
+                    || pos.y < y0 - 1.0
+                    || pos.x + size.x > x1 + 1.0
+                    || pos.y + size.y > y1 + 1.0)
+            {
+                problems.push(format!(
+                    "{ui_scale} {w}x{h}: a zone at {pos:?} {size:?} leaves the frame {:?}",
+                    [x0, y0, x1, y1]
+                ));
+            }
+        }
+        let bottom = reflow.preview_square()[3] * scale;
+        match frame.draws.iter().find_map(|draw| match draw {
+            UiDraw::Text { text, pos, .. } if text == "Total Biomass:" => Some(*pos),
+            _ => None,
+        }) {
+            Some(pos) if pos.y >= bottom => {}
+            other => problems.push(format!(
+                "{ui_scale} {w}x{h}: Total Biomass at {other:?}, the preview ends at {bottom}"
+            )),
+        }
+    }
+    crate::ui::set_ui_scale_settings(true, 1.0, 1.0);
+    assert!(
+        (scales[3] - scales[1] * 2.0).abs() < 1e-4,
+        "the editor kept the frame of the other interface scale: {scales:?}"
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// SPEC-047 B1/B2: the refresh button of the save form is drawn over the picture, whole, and its click area is the rectangle it is drawn in.
+#[test]
+fn saver_form_draws_reset_to_preview_over_the_picture() {
+    let native = workspace_path("assets/game/ui_runtime_native.json.gz");
+    let Ok(runtime) = RuntimeUi::load_native(&native) else {
+        eprintln!("skipping: the native runtime dump is absent");
+        return;
+    };
+    let Ok(Some(mut ui)) = UiAssets::discover() else {
+        eprintln!("skipping: UI assets are absent");
+        return;
+    };
+    let _ = crate::load_native_sprite_manifest(&mut ui);
+    let picture = std::sync::Arc::new(crate::ui::UiTexture {
+        width: 4,
+        height: 4,
+        rgba: vec![255; 4 * 4 * 4],
+    });
+    for (ui_scale, w, h) in [
+        (1.0_f32, 1920.0_f32, 1080.0_f32),
+        (0.75, 1920.0, 1080.0),
+        (1.0, 1600.0, 1200.0),
+    ] {
+        crate::ui::set_ui_scale_settings(true, 1.0, ui_scale);
+        let scale = UiFrame::scaler(w, h);
+        let form = SaverForm {
+            name: "test",
+            description: "short",
+            focus: 0,
+            caret: crate::text_field::Caret::at_end("test"),
+            problem: None,
+            exists: false,
+            picture: Some(std::sync::Arc::clone(&picture)),
+            actions: [UiAction::Consume; 4],
+            first_hit: 43_300,
+            refresh: Some(UiAction::Consume),
+        };
+        let mut frame = UiFrame::new(scale);
+        runtime.emit_saver_form(&mut frame, &form, &ui, w, h, None);
+        let pixels_at = frame
+            .draws
+            .iter()
+            .rposition(|draw| matches!(draw, UiDraw::Pixels { .. }))
+            .expect("the picture");
+        let UiDraw::Pixels { pos, size, .. } = &frame.draws[pixels_at] else {
+            unreachable!()
+        };
+        let picture_rect = (*pos, *size);
+        // The button's draws: small squares (26 reference px) drawn after the picture.
+        let after: Vec<_> = frame.draws[pixels_at + 1..]
+            .iter()
+            .filter_map(|draw| match draw {
+                UiDraw::NineSlice { pos, size, .. } | UiDraw::Image { pos, size, .. }
+                    if (size.x - 26.0 * scale).abs() <= 2.0 * scale
+                        && (size.y - 26.0 * scale).abs() <= 2.0 * scale =>
+                {
+                    Some((*pos, *size))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !after.is_empty(),
+            "scale {ui_scale} ({w}x{h}): the button is not drawn over the picture"
+        );
+        for (bpos, bsize) in &after {
+            assert!(
+                bpos.x >= picture_rect.0.x - 1.0
+                    && bpos.y >= picture_rect.0.y - 1.0
+                    && bpos.x + bsize.x <= picture_rect.0.x + picture_rect.1.x + 1.0
+                    && bpos.y + bsize.y <= picture_rect.0.y + picture_rect.1.y + 1.0,
+                "scale {ui_scale} ({w}x{h}): the button is not whole inside the picture's frame"
+            );
+        }
+        // B2: the click area is where the button is drawn.
+        let (_, hit_pos, hit_size) = *frame
+            .hits
+            .iter()
+            .find(|hit| hit.0 == 43_304)
+            .expect("the refresh hit");
+        let (bpos, bsize) = after[0];
+        assert!(
+            (hit_pos.x - bpos.x).abs() <= 2.0 * scale
+                && (hit_pos.y - bpos.y).abs() <= 2.0 * scale
+                && (hit_size.x - bsize.x).abs() <= 2.0 * scale,
+            "scale {ui_scale} ({w}x{h}): the click area is not the drawn rectangle"
+        );
+    }
 }

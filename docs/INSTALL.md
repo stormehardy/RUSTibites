@@ -4,7 +4,35 @@ RUSTibites is distributed as a **portable zip**: there is no installer, no
 service and no registry changes. Download the release zip, unzip it anywhere
 writable (for example `%USERPROFILE%\RUSTibites`), and run the executable.
 
-## Release status: 0.2.3 released (2026-11-03)
+## Release method in this fork (decided 2026-12-21)
+
+From now on, releases of this fork are built the way upstream builds its tester package, with
+[`tools/release/build_alpha.ps1`](../tools/release/build_alpha.ps1), and are shared through Discord.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\release\build_alpha.ps1
+```
+
+- Output: a zip and its `.sha256` under `target\alpha-package\`. Players unzip it and run `Play.bat`.
+- The zip carries no game art: the first run extracts it from the player's own copy of The Bibites.
+- Building it needs Python; the first build installs UnityPy, Pillow and PyInstaller into `target\venv`.
+
+First package: `RUSTibites-alpha-2026-12-21-feea3ae.zip` (built 2026-12-21, 50 MB, about 5 minutes on the first run), shared through Discord; not yet tried on a clean machine. `package.ps1` and the
+`v*` tag workflow (`.github/workflows/release.yml`) still exist and produce the older portable zip; the
+sections below describe that zip.
+
+## Release status: 0.3.0 released (2026-12-19)
+
+| field | value |
+|---|---|
+| artifact | `RUSTibites-0.3.0-windows-x64.zip` (built by `tools\release\package.ps1`) |
+| size and SHA-256 | in `SHA256SUMS.txt` of the release and in `docs/CHANGELOG.md` (the zip embeds this file, so its own hash cannot be written here) |
+| contents | `rustibites.exe`, `rustibites-view.exe`, project icons, `docs/`, licences, `VERSION.txt`. Built with `-ExcludeGameAssets`: no sprite, font or UI data extracted from the game, so the viewer uses its procedural renderer (to use game art, extract it from your own copy, see `docs/ASSETS.md`) |
+
+Covers `SPEC-040` to `SPEC-052` (UI fixes, tps stability, two measured performance gains, instruments). What was measured
+and what was not: `docs/CHANGELOG.md`, section 0.3.0. Simulation stays bit-exact in Faithful mode.
+
+## Historical 0.2.3 release (2026-11-03)
 
 | field | value |
 |---|---|
@@ -65,7 +93,7 @@ matches `E533D78A…` and packaged CLI Default 600 t exits 0 (1→10 bibites). *
 external zip hash** (the packaging pass embeds docs before the final self-referential hash update); use
 `SHA256SUMS.txt`/this external table as authoritative.
 
-**0.2.0:** historical package (118.31 MB / `a6cc1396…`). **0.2.1/0.2.2:** historical packages above; **0.2.3:** released above.
+**0.2.0:** historical package (118.31 MB / `a6cc1396…`). **0.2.1/0.2.2:** historical packages above; **0.2.3:** historical, above; **0.3.0:** current release, at the top.
 
 **Deferred in 0.2.1:** editor template save/continue, exact editor skin, node drag/anchors, exact lineage
 rung/distribution, secondary panels/challenges; Steam/audio out of scope. The **0.1.0** values below are

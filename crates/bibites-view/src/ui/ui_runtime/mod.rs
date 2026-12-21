@@ -1398,6 +1398,7 @@ impl RuntimeUi {
                     .zone_name_edit
                     .as_ref()
                     .map(|(index, text)| (*index as u16, text.as_str())),
+                tag_edit: app.spawn_tag_edit,
             }),
         };
         // The list header and heading prefabs come from the scenario editor's capture (the
@@ -1413,9 +1414,11 @@ impl RuntimeUi {
                 }
                 editor.canvases.iter().find_map(find_editor)
             });
+        // The frame is in window px: the interface scale is part of what it shows, not only the window.
         let key = crate::dyn_panel::state_key(&input)
             ^ u64::from(width.to_bits()).rotate_left(17)
-            ^ u64::from(height.to_bits());
+            ^ u64::from(height.to_bits())
+            ^ u64::from(scale.to_bits()).rotate_left(41);
         if let Ok(cache) = self.dyn_cache.lock()
             && let Some((cached_key, cached)) = cache.as_ref()
             && *cached_key == key
@@ -1525,9 +1528,11 @@ impl RuntimeUi {
         let tps = menu.tps_defaults();
         let scale = UiFrame::scaler(width, height);
         let reflow = self.editor_reflow(Vec2::new(width / scale, height / scale));
+        // The frame is in window px: the interface scale is part of what it shows, not only the window.
         let key = crate::scenario_editor::state_key(editor, tps)
             ^ u64::from(width.to_bits()).rotate_left(17)
-            ^ u64::from(height.to_bits());
+            ^ u64::from(height.to_bits())
+            ^ u64::from(scale.to_bits()).rotate_left(41);
         let cached = self.dyn_cache.lock().ok().and_then(|cache| {
             cache
                 .as_ref()
@@ -1621,7 +1626,7 @@ impl RuntimeUi {
             &mut frame,
             &crate::scenario_editor::preview_shapes(&editor.settings, &editor.scenario),
             menu.user_settings().color("Fertility Color"),
-            reflow.preview_square(),
+            reflow.zones_square(),
             scale,
         );
         if let Some(popup) = editor.popup.as_ref() {
@@ -2054,6 +2059,7 @@ impl RuntimeUi {
             name: &editor.save_name,
             description: &editor.save_description,
             focus,
+            caret: editor.save_carets[usize::from(focus.min(1))],
             problem: menu.editor_name_problem(),
             exists: !official && menu.editor_name_exists(),
             picture: editor.save_preview.clone(),
@@ -2064,7 +2070,7 @@ impl RuntimeUi {
                 UiAction::Menu(crate::ui::MenuCommand::EditorAnswer(false)),
             ],
             first_hit: 43_300,
-            refresh: None,
+            refresh: Some(UiAction::Menu(crate::ui::MenuCommand::EditorRefreshPreview)),
         };
         self.emit_saver_form(frame, &form, ui, width, height, metrics);
     }
@@ -2097,6 +2103,7 @@ impl RuntimeUi {
             name: &saver.name,
             description: &saver.description,
             focus: u8::from(saver.focus == Field::Description),
+            caret: saver.caret,
             problem: saver.name_problem(),
             exists: saver.name_problem() != Some("official") && app.scenario_saver_name_exists(),
             picture: saver.picture.clone(),
@@ -2251,12 +2258,12 @@ impl RuntimeUi {
         );
         // The typed texts (the focused field shows a caret) and the placeholders.
         let name_text = if focus == 0 {
-            format!("{}|", form.name)
+            crate::text_field::with_caret_at(form.name, form.caret.pos)
         } else {
             form.name.to_owned()
         };
         let desc_text = if focus == 1 {
-            format!("{}|", form.description)
+            crate::text_field::with_caret_at(form.description, form.caret.pos)
         } else {
             form.description.to_owned()
         };
@@ -2280,7 +2287,13 @@ impl RuntimeUi {
         if let Some(node) = find_mut(&mut root, &|n: &Node| n.name == "Upload new image") {
             set_active(node, false);
         }
-        let refresh_rect = [preview_x + 2.0, content_top + 38.1, 26.0, 26.0];
+        // Top-right corner of the picture (SPEC-047 D1): the picture is drawn after the form, so the button is drawn again over it below.
+        let refresh_rect = [
+            preview_x + 400.0 - 40.0,
+            content_top + 28.1 + 14.0,
+            26.0,
+            26.0,
+        ];
         if let Some(node) = find_mut(&mut root, &|n: &Node| n.name == "ResetToPreview") {
             if form.refresh.is_some() {
                 set_rect(
@@ -2318,6 +2331,26 @@ impl RuntimeUi {
                 }
             }
         }
+        // The button's own layer (SPEC-047 D1): the form is drawn without it, the picture goes over the form and the button over the picture.
+        let button_layer = if form.refresh.is_some() {
+            let mut only_button = root.clone();
+            keep_only_named(&mut only_button, "ResetToPreview");
+            if let Some(node) = find_mut(&mut root, &|n: &Node| n.name == "ResetToPreview") {
+                set_active(node, false);
+            }
+            self.replay_replacement(
+                "main_menu_scenario_editor",
+                &is_saver,
+                &only_button,
+                ui,
+                width,
+                height,
+                metrics,
+                43_150,
+            )
+        } else {
+            None
+        };
         let Some(layer) = self.replay_replacement(
             "main_menu_scenario_editor",
             &is_saver,
@@ -2370,6 +2403,20 @@ impl RuntimeUi {
                 size,
             });
         }
+        // The click area is the rectangle the button is drawn in (it is not `refresh_rect` when the UI scale is not 1).
+        let mut refresh_drawn: Option<(Vec2, Vec2)> = None;
+        if let Some(button) = button_layer {
+            refresh_drawn = button.draws.iter().find_map(|draw| match draw {
+                UiDraw::NineSlice { pos, size, .. } | UiDraw::Image { pos, size, .. }
+                    if (size.x - 26.0 * scale).abs() <= 2.0 * scale
+                        && (size.y - 26.0 * scale).abs() <= 2.0 * scale =>
+                {
+                    Some((*pos, *size))
+                }
+                _ => None,
+            });
+            frame.draws.extend(button.draws);
+        }
         let hit = |frame: &mut UiFrame, id: UiId, rect: [f32; 4], action: UiAction| {
             frame.hit(
                 id,
@@ -2406,7 +2453,10 @@ impl RuntimeUi {
             form.actions[3],
         );
         if let Some(refresh) = form.refresh {
-            hit(frame, first + 4, refresh_rect, refresh);
+            match refresh_drawn {
+                Some((pos, size)) => frame.hit(first + 4, pos, size, refresh),
+                None => hit(frame, first + 4, refresh_rect, refresh),
+            }
         }
     }
 
@@ -2773,6 +2823,7 @@ impl RuntimeUi {
             challenge_dx: delta("/LeftSide Buttons/ChallengeOptions")[0],
             preview: delta("/Preview Holder/ZonePreview"),
             estimation_dx: [line[0], line[0] + line[2]],
+            estimation_dy: line[1],
         }
     }
 
@@ -2969,6 +3020,8 @@ struct SaverForm<'a> {
     description: &'a str,
     /// The field with the focus (0 the name, 1 the description).
     focus: u8,
+    /// The caret of the field with the focus.
+    caret: crate::text_field::Caret,
     /// Why the name cannot be used: `"invalid"` or `"official"`.
     problem: Option<&'static str>,
     /// A user scenario of this name exists.
@@ -2979,7 +3032,7 @@ struct SaverForm<'a> {
     actions: [UiAction; 4],
     /// The first click-area id of the form's four controls.
     first_hit: UiId,
-    /// The refresh control of the preview (the world's saver only; the title editor has none).
+    /// The refresh control of the preview (`ResetToPreview`: the world's saver and the title editor's, SPEC-043 D5).
     refresh: Option<UiAction>,
 }
 
@@ -3359,3 +3412,25 @@ mod inspector_live_tests;
 
 #[cfg(test)]
 mod title_hit_probe;
+
+#[cfg(test)]
+mod follow_cost_probe;
+
+/// Leaves active only the node called `name`, its descendants and the chain of its ancestors (everything else of the tree is switched off), so that
+/// a replay of the tree draws that one control (the ancestors keep their geometry and lose their pictures and texts).
+fn keep_only_named(node: &mut Node, name: &str) -> bool {
+    if node.name == name {
+        crate::dyn_panel::set_active(node, true);
+        return true;
+    }
+    let mut found = false;
+    for child in &mut node.children {
+        found |= keep_only_named(child, name);
+    }
+    node.active = found;
+    node.active_in_hierarchy = found;
+    // An ancestor stays only as the chain the button hangs from: it draws nothing of its own.
+    node.images.clear();
+    node.texts.clear();
+    found
+}

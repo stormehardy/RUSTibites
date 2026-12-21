@@ -226,12 +226,21 @@ pub struct BibiteScratch {
     pub(super) lanes: PassBLanes,
     /// The pellets at rest that the physics bridge keeps out of the step.
     pub(super) sleep: PelletSleep,
+    /// The coasting pellets due this tick (reused; see `pellet_sleep`).
+    pub(super) coast_due: Vec<u32>,
+    /// The corpses at rest that the physics bridge keeps out of the step (see `corpse_sleep`).
+    pub(super) corpse_sleep: super::corpse_sleep::CorpseSleep,
+    /// Per dense position of the last build: whether the corpse there sleeps (`corpse_sleep::ASLEEP`) (reused).
+    pub(super) corpse_state: Vec<u8>,
     /// The step's contacts and triggers cut into rows per bibite, for the sweep after the step.
     pub(super) bridge: BridgeRows,
     /// Tests: `(viewer tag, target tag, snapshot)` of every mouth target a dense-order turn looked at, in order; a parallel
     /// tick must show exactly what the serial tick shows.
     #[cfg(test)]
     pub(crate) snapshot_log: Vec<(u64, u64, String)>,
+    /// Tests: corpse turns the serial pass B took without `get_mut` (the pool counts its own in [`PassBLanes`]).
+    #[cfg(test)]
+    pub(crate) serial_corpse_turns: u64,
 }
 
 /// How the bibites' pass-B turns were shared between the worker pool and the calling thread over a run (observational).
@@ -324,9 +333,14 @@ impl BibiteScratch {
     }
 
     /// Moves the stage times of the body tick and of the physics step into `timings`.
-    pub fn drain_clocks(&mut self, timings: &mut crate::sim::PhaseTimings) {
+    pub fn drain_clocks(
+        &mut self,
+        timings: &mut crate::sim::PhaseTimings,
+        load: &mut crate::sim::LoadStats,
+    ) {
         self.clock.drain_into(timings);
         self.physics.clock.drain_into(timings);
+        self.physics.load.drain_into(load);
     }
 
     /// Forgets which collider pairs were touching (call after restoring a
@@ -347,6 +361,24 @@ impl BibiteScratch {
     #[must_use]
     pub fn pellet_sleep_stats(&self) -> crate::pellet_sleep::SleepStats {
         self.sleep.stats()
+    }
+
+    /// Tests: lets the resting-pellet layer coast pellets or not.
+    #[cfg(test)]
+    pub(crate) fn set_pellet_coasting(&mut self, on: bool) {
+        self.sleep.set_coasting(on);
+    }
+
+    /// Tests: what the resting-corpse layer of the physics bridge did.
+    #[cfg(test)]
+    pub(crate) fn corpse_sleep_stats(&self) -> super::corpse_sleep::CorpseSleepStats {
+        self.corpse_sleep.stats()
+    }
+
+    /// Tests: lets the resting-corpse layer put corpses to sleep or not.
+    #[cfg(test)]
+    pub(crate) fn set_corpse_sleep(&mut self, on: bool) {
+        self.corpse_sleep.off = !on;
     }
 
     /// Dense rank of the record `id` names (`u32::MAX` when it has no live record).
@@ -424,7 +456,14 @@ impl BibiteRecord {
 }
 
 /// What a bibite showing its mouth targets sees of another bibite `r`, whose tag is `tag`.
-pub(super) fn bibite_snapshot(tag: u64, r: &BibiteRecord) -> TargetSnapshot {
+///
+/// `meat_amount` is `Meat.AmountOfEnergy(totalEnergy)` with the live fat and meat energy densities (`BibiteMouth.cs:479`), the same
+/// expression `resolve_swallow` adds to the predator's stomach.
+pub(super) fn bibite_snapshot(
+    tag: u64,
+    r: &BibiteRecord,
+    settings: &SimSettings,
+) -> TargetSnapshot {
     TargetSnapshot {
         tag,
         pos: r.pos,
@@ -436,8 +475,9 @@ pub(super) fn bibite_snapshot(tag: u64, r: &BibiteRecord) -> TargetSnapshot {
         armor_strength: r.armor.effective_strength(),
         body_length: r.body.geometry.body_length,
         meat_amount: r.body.corpse_meat_energy(
-            r.egg_layer.progress * r.egg_layer.egg_energy + r.fat.amount * 30.0,
-        ) / 10.0,
+            r.egg_layer.progress * r.egg_layer.egg_energy
+                + r.fat.amount * settings.materials.fat.energy_density,
+        ) / settings.materials.meat.energy_density,
         stomach_amount: r.stomach.total_amount(),
         ..TargetSnapshot::default()
     }
@@ -448,10 +488,11 @@ impl BibiteStore {
         &self,
         tag: u64,
         pellets: &PelletStore,
+        settings: &SimSettings,
     ) -> Option<TargetSnapshot> {
         if let Some(id) = bibite_id_from_tag(tag) {
             let r = self.get(id)?;
-            return Some(bibite_snapshot(tag, r));
+            return Some(bibite_snapshot(tag, r, settings));
         }
         if let Some(id) = pellet_id_from_tag(tag) {
             let view = pellets.get(id)?;
@@ -847,7 +888,7 @@ impl BibiteStore {
                                 let tag = bibite_tag(record.id);
                                 if wanted_tags.binary_search(&tag).is_ok() {
                                     part.snapshots
-                                        .push((tag, Some(bibite_snapshot(tag, record))));
+                                        .push((tag, Some(bibite_snapshot(tag, record, settings))));
                                 }
                             }
                             if record.body.dead {
@@ -1179,6 +1220,10 @@ impl BibiteStore {
     /// collection. No organ/movement/energy-side cross-record effects.
     #[inline]
     pub(super) fn tick_brain_pre(&mut self, id: BibiteId, ctx: &mut BibiteTickCtx<'_>) {
+        // Pass A does nothing to a corpse, and `get_mut` would mark its summary for a rebuild.
+        if self.get(id).is_some_and(|record| record.body.dead) {
+            return;
+        }
         let Some(record) = self.get_mut(id) else {
             return;
         };
@@ -1363,6 +1408,29 @@ impl BibiteStore {
         let Some(slot) = self.slot_of(id) else {
             return;
         };
+        // A corpse decays without being taken through `get_mut`, which would mark its summary for a rebuild: its turn
+        // changes nothing the summaries or the HUD read, and whatever changed it from outside a turn has marked it already.
+        // The cache and the pose are renewed as `get_mut` would have forced. A corpse that lays the eggs of its womb as it
+        // dies takes the whole turn below.
+        if let Some(record) = self.records[slot].as_mut()
+            && record.body.dead
+            && !(record.body.dying && record.born && record.egg_layer.n_eggs() > 0)
+        {
+            #[cfg(test)]
+            {
+                ctx.scratch.serial_corpse_turns += 1;
+            }
+            if record.body.corpse_tick(dt, bs).exploded {
+                // The burst takes the record as every other change from outside a turn does.
+                if self.get_mut(id).is_some() {
+                    self.burst_corpse(id, ctx);
+                }
+            } else {
+                record.refresh_physics_cache(env);
+                self.sync_pose_slot(slot);
+            }
+            return;
+        }
         {
             let Some(record) = self.get_mut(id) else {
                 return;
@@ -1570,13 +1638,13 @@ impl BibiteStore {
                         Ok(index) => ctx.scratch.pre_snapshots[index].1,
                         Err(_) => {
                             lane_violation("a target nobody took a first snapshot of");
-                            self.snapshot_target(tag, ctx.pellets)
+                            self.snapshot_target(tag, ctx.pellets, ctx.settings)
                         }
                     };
                 }
             }
         }
-        self.snapshot_target(tag, ctx.pellets)
+        self.snapshot_target(tag, ctx.pellets, ctx.settings)
     }
 
     /// `BibiteBody.ExplodeToMeat` (cs:847-863): bursts a body into a meat
@@ -1863,6 +1931,7 @@ impl BibiteStore {
             );
             let report = report_for_numbers(report, had_numbers);
             record.let_go_on_death(ctx.pellets);
+            record.mouth_off_on_death();
             (
                 report,
                 record.pos,

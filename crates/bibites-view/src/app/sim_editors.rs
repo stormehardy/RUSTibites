@@ -108,8 +108,12 @@ impl App {
     /// Hands the world to the simulation thread; `world` becomes a husk with its settings.
     pub(super) fn send_world_away(&mut self) {
         let husk = crate::sim_thread::husk_like(&self.world);
-        let world = std::mem::replace(&mut self.world, husk);
+        let mut world = std::mem::replace(&mut self.world, husk);
         self.accumulator = 0.0;
+        // The thread follows the engine speed as it changes; the mode is set here (the Settings screens that change it take the world
+        // home first).
+        world.set_slow_motion(self.slow_motion);
+        let _ = world.set_speed(self.engine_speed().clamp(MIN_SPEED, MAX_SPEED));
         // Until the thread publishes its first snapshot the window shows what it drew last, with the numbers of the world as
         // it leaves (the husk would read as an empty world with the clock at zero).
         let seed = std::sync::Arc::new(crate::sim_thread::Snapshot {
@@ -139,6 +143,8 @@ impl App {
         sim.set_request(request);
         sim.clear_snapshot();
         self.sim_ticks_seen = sim.ticks();
+        self.worker_counted_at = self.wall_time;
+        self.sim_steps_seen = sim.steps();
         sim.run(Box::new(world));
         self.world_away = true;
         self.snapshot = Some(seed);
@@ -185,14 +191,23 @@ impl App {
             return 0;
         };
         let total = sim.ticks();
+        let steps_total = sim.steps();
         let delta = total.saturating_sub(self.sim_ticks_seen);
         self.sim_ticks_seen = total;
+        let steps = steps_total.saturating_sub(self.sim_steps_seen);
+        self.sim_steps_seen = steps_total;
         self.sim_ticks += delta;
         self.autopan_owed += delta;
-        let fixed = self.world.settings.fixed_dt();
-        for _ in 0..delta.min(10_000) {
-            self.time_keeper.fixed_tick(self.wall_time, fixed);
-        }
+        // `TimeKeeper.FixedUpdate` counts steps: the ticks' own in the game's slow motion (SPEC-035 D4).
+        let step = self.step_dt(self.engine_speed().clamp(MIN_SPEED, MAX_SPEED));
+        // They ran since the last count: counted over that time, not all at the moment of this frame (SPEC-044).
+        self.time_keeper.fixed_ticks_spread(
+            self.worker_counted_at,
+            self.wall_time,
+            u32::try_from(steps.min(10_000)).unwrap_or(10_000),
+            step,
+        );
+        self.worker_counted_at = self.wall_time;
         delta
     }
 
@@ -266,6 +281,24 @@ impl App {
     #[must_use]
     pub fn engine_speed(&self) -> f32 {
         self.speed * self.engine_fraction
+    }
+
+    /// Hands the slow-motion mode and the engine speed to the world before its ticks (SPEC-035 D4): `Time.timeScale` is the engine scale,
+    /// and in the game's slow motion it sets the steps' length.
+    pub(super) fn sync_slow_motion(&mut self, engine: f32) {
+        self.world.set_slow_motion(self.slow_motion);
+        let _ = self.world.set_speed(engine.clamp(MIN_SPEED, MAX_SPEED));
+    }
+
+    /// The length of the steps the time panel counts (`Time.fixedDeltaTime`): `1 / sim_tps`, or `speed / sim_tps` in the game's slow motion
+    /// below 1x (the world's step, bit for bit: `base * speed`).
+    pub(super) fn step_dt(&self, speed: f32) -> f32 {
+        let fixed = self.world.settings.fixed_dt();
+        if self.slow_motion == SlowMotionMode::Vanilla && speed < 1.0 {
+            fixed * speed
+        } else {
+            fixed
+        }
     }
 
     /// Sets the time slider's target (`TimeController.SetTarget`): the engine scale follows at once when it is lowered or
@@ -558,17 +591,30 @@ impl App {
     /// Where the held slider's handle goes (reference px on the track's axis) for the pointer at screen `cursor_x`: the pointer less the offset
     /// the press took, `None` while a press on the handle has not moved. Every held slider of the game reads its value from this.
     pub(crate) fn slider_x(&mut self, cursor_x: f32) -> Option<f32> {
-        let scale = crate::ui::UiFrame::scaler(self.camera.screen.x, self.camera.screen.y);
+        let (scale, shift) = self.slider_canvas();
         self.slider_moved(cursor_x)
-            .then(|| cursor_x / scale - self.slider_grab)
+            .then(|| cursor_x / scale - shift - self.slider_grab)
+    }
+
+    /// The scale and the horizontal move (reference px) the sliders' tracks are at: the UI's own, or the Bibite Editor's anchor while it is open (it
+    /// covers the screen, so no other panel's slider is held then).
+    fn slider_canvas(&self) -> (f32, f32) {
+        let (width, height) = (self.camera.screen.x, self.camera.screen.y);
+        if self.bibite_editor.is_some() {
+            let place = crate::template_editor_ui::place(width, height);
+            (place.s, place.shift.x)
+        } else {
+            (crate::ui::UiFrame::scaler(width, height), 0.0)
+        }
     }
 
     /// A press at screen `cursor_x` takes a slider whose handle sits at `fraction` of `track` (reference px; `None`: no handle to take): the
     /// press holds it by the handle or, on the track, moves the handle under the pointer.
     pub fn press_slider(&mut self, fraction: Option<f32>, track: (f32, f32), cursor_x: f32) {
-        let scale = crate::ui::UiFrame::scaler(self.camera.screen.x, self.camera.screen.y);
-        let grab = fraction
-            .and_then(|fraction| crate::menu::slider_grab_at(fraction, track, cursor_x / scale));
+        let (scale, shift) = self.slider_canvas();
+        let grab = fraction.and_then(|fraction| {
+            crate::menu::slider_grab_at(fraction, track, cursor_x / scale - shift)
+        });
         self.begin_slider_hold(grab, cursor_x);
     }
 
@@ -1344,7 +1390,8 @@ impl App {
 
     /// A control of the Bibite Editor was clicked.
     pub fn apply_editor_action(&mut self, action: crate::template_editor_ui::EditorAction) {
-        use crate::template_editor_ui::{EditorAction, VISIBLE_ROWS, max_scroll_rows};
+        use crate::template_editor_ui::{EditorAction, max_scroll_rows, visible_rows};
+        let (width, height) = (self.camera.screen.x, self.camera.screen.y);
         let Some(session) = self.bibite_editor.as_mut() else {
             return;
         };
@@ -1379,10 +1426,11 @@ impl App {
             }
             EditorAction::Page(up) => {
                 let rows = &mut session.view.scroll_rows;
+                let (page, max) = (visible_rows(width, height), max_scroll_rows(width, height));
                 *rows = if up {
-                    rows.saturating_sub(VISIBLE_ROWS)
+                    (*rows).min(max).saturating_sub(page)
                 } else {
-                    (*rows + VISIBLE_ROWS).min(max_scroll_rows())
+                    (*rows + page).min(max)
                 };
             }
             EditorAction::Brain(action) => self.editor_brain_action(action),
@@ -1571,6 +1619,7 @@ impl App {
     /// and scrolls its lists (`cursor` in window px).
     pub fn editor_wheel(&mut self, cursor: Vec2, notches: f32) {
         use crate::template_editor_ui::{Tab, max_scroll_rows};
+        let max = max_scroll_rows(self.camera.screen.x, self.camera.screen.y);
         let Some(session) = self.bibite_editor.as_mut() else {
             return;
         };
@@ -1583,9 +1632,9 @@ impl App {
         }
         let rows = &mut session.view.scroll_rows;
         *rows = if notches > 0.0 {
-            rows.saturating_sub(1)
+            (*rows).min(max).saturating_sub(1)
         } else {
-            (*rows + 1).min(max_scroll_rows())
+            (*rows + 1).min(max)
         };
     }
 
@@ -2747,6 +2796,8 @@ impl App {
         // Clamp huge frame times (e.g. after dragging the window) so a single
         // stall cannot make the viewer simulate minutes in one frame.
         let dt = frame_dt.clamp(0.0, 0.25);
+        // The time the world owes for this frame: a stalled frame owes a couple of frames, not all of its time (SPEC-044).
+        let owed_dt = self.frame_pace.debt_secs(f64::from(frame_dt));
         // A selected tower that is gone (another world was loaded) leaves the selection.
         if self.selected_tool.is_some() && self.selected_tool_id().is_none() {
             self.clear_target();
@@ -2796,7 +2847,8 @@ impl App {
         }
         let fixed = f64::from(self.world.settings.fixed_dt());
         let engine = self.engine_speed();
-        self.accumulator += f64::from(dt) * f64::from(engine);
+        self.sync_slow_motion(engine);
+        self.accumulator += owed_dt * f64::from(engine);
         if self.overlap_worth_it(fixed) {
             // The owed ticks run on the helper thread while the window draws and presents this frame
             // ([`App::dispatch_overlapped_ticks`]); they stay in the accumulator until then. What follows in this method is about
@@ -2815,29 +2867,39 @@ impl App {
             let mut spent = 0.0_f64;
             let mut steps = 0_u32;
             let cap = self.catchup_cap();
+            // SPEC-046: the frame's ticks are timed for the frame log only when it is on.
+            let probe_started = super::tick_probe::enabled().then(std::time::Instant::now);
             while self.accumulator >= fixed && steps < cap {
                 // One tick always runs when one is owed; more only while the next is expected to fit the room.
                 if steps >= 1 && room.is_some_and(|room| spent + self.tick_cost > room) {
                     break;
                 }
+                // A probe of the pool tuner costs up to twice a tick: only the tick the frame owes anyway may start one (SPEC-044).
+                self.world.hold_pool_probes(steps >= 1);
                 let started = std::time::Instant::now();
                 self.world.tick();
                 self.step_autopan(self.world.settings.fixed_dt());
                 self.accumulator -= fixed;
                 self.sim_ticks += 1;
-                // `TimeKeeper.FixedUpdate`: every tick that really ran counts towards the ticks per second.
-                self.time_keeper
-                    .fixed_tick(self.wall_time, self.world.settings.fixed_dt());
                 steps += 1;
                 let took = self.tick_seconds(started.elapsed());
                 spent += took;
-                self.tick_cost = if self.tick_cost == 0.0 {
-                    took
-                } else {
-                    0.7 * self.tick_cost + 0.3 * took
-                };
+                // `TimeKeeper.FixedUpdate`: every step that really ran counts towards the ticks per second (a tick is several in the
+                // game's slow motion, SPEC-035 D4), at the moment it ran (SPEC-044).
+                let step = self.step_dt(self.world.speed());
+                self.time_keeper.fixed_ticks_spread(
+                    self.wall_time + spent - took,
+                    self.wall_time + spent,
+                    self.world.steps_last_tick(),
+                    step,
+                );
+                self.tick_cost = crate::pacing::next_tick_cost(self.tick_cost, took);
             }
             self.last_tick_secs = spent;
+            if let Some(started) = probe_started {
+                let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                super::tick_probe::note(&self.world, u64::from(steps), nanos);
+            }
             if self.accumulator >= fixed {
                 // The cap or the room is used up: drop the backlog instead of spiralling.
                 self.accumulator = 0.0;
@@ -2898,6 +2960,14 @@ impl App {
     /// The window calls this when it begins a frame (after [`App::join_overlapped_ticks`]).
     pub fn begin_frame(&mut self) {
         self.frame_started = Some(std::time::Instant::now());
+        self.ui_before_dispatch = 0.0;
+    }
+
+    /// The window spent `secs` building the UI (the panels' frame) before this frame's ticks were handed to the helper. In the game the UI costs next to nothing;
+    /// here a panel, a selection or a followed bibite can cost milliseconds every frame, and the ticks' room lost them, which does not make those frames any
+    /// quicker (SPEC-040 etapa 4: the ticks per second fell when a panel opened).
+    pub fn note_ui_time(&mut self, secs: f64) {
+        self.ui_before_dispatch += secs.max(0.0);
     }
 
     /// Hands this frame's owed ticks to the helper thread (see [`crate::tick_overlap`]), to run while the frame is drawn and
@@ -2916,9 +2986,12 @@ impl App {
         // The player's minimum FPS allows a frame `1 / min_fps` seconds. What the frame did before this point (input, the UI's
         // routing, the display list, the UI) is serial with the ticks; the drawing and the wait for the display run beside them,
         // so only the first is taken off the room.
-        let before = self
+        // The UI built before this point is not taken off the room (SPEC-040 etapa 4): fewer ticks would not make it any quicker.
+        let before = (self
             .frame_started
-            .map_or(0.0, |started| started.elapsed().as_secs_f64());
+            .map_or(0.0, |started| started.elapsed().as_secs_f64())
+            - std::mem::take(&mut self.ui_before_dispatch))
+        .max(0.0);
         // A frame whose drawing and display take longer than that (`overlap_hidden`) has the ticks for as long as they last: they run beside it and
         // hold nothing up, and a window that is slow to draw (4K) must not get the simulation less than a small one.
         let room = (self.prefs.min_fps >= 1).then(|| {
@@ -2927,6 +3000,7 @@ impl App {
                     0.0
                 } else {
                     self.overlap_hidden
+                        .min(crate::pacing::OVERLAP_HIDDEN_CEILING_SECS)
                 })
                 .max(0.0)
         });
@@ -2947,6 +3021,14 @@ impl App {
             .start(batch);
         self.ticks_in_flight = true;
         self.overlap_dispatched = Some(std::time::Instant::now());
+        // (A model machine has no real time to add: its ticks and frames are the model's, and a run must give the same counts every time.)
+        let into_frame = if self.model_tick().is_some() {
+            0.0
+        } else {
+            self.frame_started
+                .map_or(0.0, |started| started.elapsed().as_secs_f64())
+        };
+        self.overlap_started_wall = self.wall_time + into_frame;
     }
 
     /// Takes the world back from the tick helper, waiting for the ticks it is running, and does what `advance` does for every tick
@@ -2972,6 +3054,7 @@ impl App {
             .model_overlap(finished.spent)
             .unwrap_or((beside, waited));
         self.note_overlap(beside, waited);
+        self.overlap_tick_secs += finished.spent;
         self.ticks_in_flight = false;
         let husk = std::mem::replace(&mut self.world, *finished.world);
         self.world_husk = Some(husk);
@@ -2979,9 +3062,15 @@ impl App {
         for _ in 0..finished.ticks {
             self.step_autopan(fixed);
             self.sim_ticks += 1;
-            // `TimeKeeper.FixedUpdate`: every tick that really ran counts towards the ticks per second.
-            self.time_keeper.fixed_tick(self.wall_time, fixed);
         }
+        // `TimeKeeper.FixedUpdate`: every step that really ran counts towards the ticks per second (SPEC-035 D4).
+        let step = self.step_dt(self.world.speed());
+        self.time_keeper.fixed_ticks_spread(
+            self.overlap_started_wall,
+            self.overlap_started_wall + finished.spent,
+            finished.steps,
+            step,
+        );
         self.accumulator -= f64::from(finished.ticks) * f64::from(fixed);
         if self.accumulator >= f64::from(fixed) {
             // The cap or the room is used up: drop the backlog instead of spiralling.
@@ -2995,15 +3084,9 @@ impl App {
 
     /// What a batch of ticks that ran beside `beside` seconds of drawing and display, and made the frame wait `waited` seconds for them, tells the pacing.
     pub(super) fn note_overlap(&mut self, beside: f64, waited: f64) {
-        // (One stall is not what the display usually takes.)
-        let beside = beside.min(0.5);
-        self.overlap_hidden = if self.overlap_hidden == 0.0 {
-            beside
-        } else if beside > self.overlap_hidden {
-            0.5 * self.overlap_hidden + 0.5 * beside
-        } else {
-            0.8 * self.overlap_hidden + 0.2 * beside
-        };
+        // One stall is not what the display usually takes (SPEC-044): it must not widen the room of the batches that follow.
+        self.overlap_hidden =
+            crate::pacing::learn_hidden(self.overlap_hidden, beside, &mut self.overlap_stalled_run);
         self.overlap_wait_secs += waited;
         self.overlap_batches += 1;
     }
@@ -3026,20 +3109,25 @@ impl App {
     /// the minimum because its ticks and its drawing take turns, so fewer ticks mean quicker frames. Here the ticks run beside the drawing: when the frames of the
     /// window did not wait for them (the drawing and the display held the frame up, a window of 4K on a modest graphics card), fewer ticks would not make the
     /// frames quicker and only slowed the simulation down to a tenth, so the rule is asked as if the frame rate were twice the minimum: it takes nothing off the
-    /// time scale and raises it towards the target again. When the frames did wait for the ticks the measured frame rate goes to the rule as it is.
+    /// time scale and raises it towards the target again.
+    ///
+    /// The same holds when the frames did wait for the ticks but the ticks of a frame fit in a frame of the minimum (SPEC-042 etapa 4): the ticks' room already
+    /// stops a frame's batch at `1 / min_fps`, so frames under the minimum were made slow by something else (a panel, a stall of the machine, the autosave), and
+    /// the rule answered every such half second by cutting the time scale in proportion (x80 to x20 at a quarter of the minimum), which then climbed back a
+    /// little every half second: the user's "spikes of x10, x20 and slowly back to x80". The measured frame rate goes to the rule as it is only when a frame's
+    /// ticks alone outlast a frame of the minimum (one tick longer than the room: fewer ticks, as in the game, are what makes the frames quicker).
     pub(super) fn frame_rate_for_governor(&mut self, present_fps: f32) -> f32 {
         let window = (self.wall_time - self.govern_since).max(1e-3);
         let batches = std::mem::take(&mut self.overlap_batches);
         let waited = std::mem::take(&mut self.overlap_wait_secs);
+        let tick_secs = std::mem::take(&mut self.overlap_tick_secs);
         self.govern_since = self.wall_time;
         let minimum = self.prefs.min_fps as f32;
-        if !legacy_pacing()
-            && batches > 0
-            && minimum >= 1.0
-            && present_fps < minimum
-            && waited < 0.05 * window
-        {
-            return 2.0 * minimum;
+        if !legacy_pacing() && batches > 0 && minimum >= 1.0 && present_fps < minimum {
+            let ticks_fit = tick_secs / f64::from(batches) <= 1.0 / f64::from(minimum);
+            if waited < 0.05 * window || ticks_fit {
+                return 2.0 * minimum;
+            }
         }
         present_fps
     }
@@ -3132,15 +3220,24 @@ impl App {
             return;
         }
         self.achievements.scan_timer = 0.0;
+        // `take_einstein_births` drains a counter, so it is read on every scan; the walk over the records is only for what is still locked.
+        let want_elder = !self.achievements.is_unlocked("ACH_BIBITE_1DAY");
+        let want_matriarch = !self.achievements.is_unlocked("ACH_BIBITE_100CHILDREN");
+        if self.world.take_einstein_births() > 0 {
+            self.trigger_achievement("ACH_BIBITE_EINSTEIN");
+        }
+        if !want_elder && !want_matriarch {
+            return;
+        }
         // `InternalClock`: `timeAlive` of a living bibite past 86 400 s; `BibiteEggLayingOrgan`: 100 children.
         let (mut elder, mut matriarch) = (false, false);
         for (_, record) in self.world.bibites.iter() {
             if record.body.dead {
                 continue;
             }
-            elder |= record.clock.time_alive >= 86_400.0;
-            matriarch |= record.children.len() >= 100;
-            if elder && matriarch {
+            elder |= want_elder && record.clock.time_alive >= 86_400.0;
+            matriarch |= want_matriarch && record.children.len() >= 100;
+            if elder == want_elder && matriarch == want_matriarch {
                 break;
             }
         }
@@ -3149,10 +3246,6 @@ impl App {
         }
         if matriarch {
             self.trigger_achievement("ACH_BIBITE_100CHILDREN");
-        }
-        // `BibiteBody.Born`: a natural birth with 100 hidden nodes.
-        if self.world.take_einstein_births() > 0 {
-            self.trigger_achievement("ACH_BIBITE_EINSTEIN");
         }
     }
 

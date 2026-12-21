@@ -176,6 +176,7 @@ impl World {
     /// the buffers in dense slot order. The simulation state is identical by
     /// construction (same per-bibite function, same write order).
     pub fn step_sensing(&mut self) {
+        let mut lap = std::time::Instant::now();
         self.senses_scratch.clear();
         // Prefilter before moving any store out of the world: most ticks have no
         // bibite due (sense cadence is 1/10 ticks), and moving the spatial hash
@@ -205,6 +206,8 @@ impl World {
                 .collect::<Vec<_>>(),
             "the parallel prefilter for due senses differs from the plain one"
         );
+        self.load_stats.sense_due += ids.len() as u64;
+        self.lap_sensing(crate::sim::Stage::SenseDue, &mut lap);
         if ids.is_empty() {
             self.sensing_due_ids = ids;
             return;
@@ -212,6 +215,7 @@ impl World {
         // The vision lookups ask the spatial hash where the bibites are *now* (`Physics2D.Overlap*` reads the colliders' current places): a
         // bibite's entry moves with it. (Without this, an entry stayed where its bibite was spawned or loaded and the others stopped seeing it.)
         self.refresh_bibite_hash();
+        self.lap_sensing(crate::sim::Stage::SenseHash, &mut lap);
         // The prefilter above tells us how many bibites are due: from `ParallelGates::sensing` of them (in a world that is on the
         // pool at all) a worker for every quarter of that, at most the pool. Below it the serial path (bit-identical to --threads 1) runs.
         let sensing_workers = crate::sim::ParallelGates::workers_for(
@@ -310,6 +314,15 @@ impl World {
             results.clear();
             self.senses_scratch = results;
         }
+        self.lap_sensing(crate::sim::Stage::SenseQuery, &mut lap);
+    }
+
+    /// Adds the time since `since` to a stage of the sensing phase and restarts the lap.
+    fn lap_sensing(&mut self, stage: crate::sim::Stage, since: &mut std::time::Instant) {
+        let now = std::time::Instant::now();
+        let slot = &mut self.phase_timings.stage_nanos[stage as usize];
+        *slot = slot.saturating_add(now.duration_since(*since).as_nanos() as u64);
+        *since = now;
     }
 
     /// Phase 5b: the body tick (`base metabolism → brain → organs → propulsion →
@@ -893,6 +906,7 @@ impl World {
         };
         let mut by_id: Vec<u32> = Vec::new();
         let mut wild: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        let mut present: Vec<crate::ids::SpeciesId> = Vec::new();
         let limit = live.len().saturating_mul(4).saturating_add(4096);
         for species in &live {
             let at = species.value() as usize;
@@ -901,11 +915,19 @@ impl World {
                     by_id.resize(at + 1, 0);
                 }
                 by_id[at] += 1;
+                if by_id[at] == 1 {
+                    present.push(*species);
+                }
             } else {
-                *wild.entry(species.value()).or_default() += 1;
+                let members = wild.entry(species.value()).or_default();
+                *members += 1;
+                if *members == 1 {
+                    present.push(*species);
+                }
             }
         }
-        self.species.reconcile_counts_with(|species| {
+        // Only the species that have (or just had) members are visited: a world that ran for hours holds thousands of extinct ones.
+        self.species.reconcile_counts_sparse(&present, |species| {
             let at = species.value() as usize;
             if at < by_id.len() {
                 by_id[at]
@@ -2205,16 +2227,32 @@ impl World {
         self.speed
     }
 
-    /// `FixedUpdate`s the last [`World::tick`] ran (1 at `speed >= 1`; 0 before the first tick).
+    /// What a tick does below 1x (SPEC-035): [`SlowMotionMode::Constant`] unless [`World::set_slow_motion`] changed it.
+    #[inline]
+    #[must_use]
+    pub fn slow_motion(&self) -> SlowMotionMode {
+        self.slow_motion
+    }
+
+    /// Changes what a tick does below 1x (SPEC-035). A new mode starts the slow-motion cycle afresh, as a new speed does.
+    pub fn set_slow_motion(&mut self, mode: SlowMotionMode) {
+        if mode != self.slow_motion {
+            self.slow_motion = mode;
+            self.slow_step_acc = 0.0;
+        }
+    }
+
+    /// `FixedUpdate`s the last [`World::tick`] ran (1 at `speed >= 1` and in [`SlowMotionMode::Constant`]; 0 before the first tick).
     #[inline]
     #[must_use]
     pub fn steps_last_tick(&self) -> u32 {
         self.steps_last_tick
     }
 
-    /// Changes the simulation speed (`TimeController.UpdateTimeScale`). At `speed >= 1` a tick is one `FixedUpdate` of
-    /// `1 / sim_tps` seconds, as before; below 1 each step is `speed / sim_tps` seconds long and a tick runs as many as add up to
-    /// one tick of simulated time (`0.5` → 2, `0.1` → 10, `0.3` → `3, 3, 4`). A new speed starts its cycle afresh.
+    /// Changes the simulation speed (`TimeController.UpdateTimeScale`). At `speed >= 1`, and at any speed in [`SlowMotionMode::Constant`],
+    /// a tick is one `FixedUpdate` of `1 / sim_tps` seconds; below 1 in [`SlowMotionMode::Vanilla`] each step is `speed / sim_tps`
+    /// seconds long and a tick runs as many as add up to one tick of simulated time (`0.5` → 2, `0.1` → 10, `0.3` → `3, 3, 4`). A new
+    /// speed starts its cycle afresh.
     ///
     /// # Errors
     ///

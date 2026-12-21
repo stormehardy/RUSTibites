@@ -840,7 +840,8 @@ impl World {
     }
 
     /// The stages of [`World::tick`], on whichever thread runs them: one logical tick of `1 / sim_tps` simulated seconds, made of
-    /// one `FixedUpdate` at `speed >= 1` and of several shorter ones below (SPEC-001 D2/D5).
+    /// one `FixedUpdate` at `speed >= 1` or in [`SlowMotionMode::Constant`], and of several shorter ones below 1x in
+    /// [`SlowMotionMode::Vanilla`] (SPEC-001 D2/D5, SPEC-035 D2/D3).
     pub(super) fn tick_stages(&mut self) {
         // The tick's length is the settings' rate: a tool that wrote `settings.sim_tps` itself (instead of [`World::set_sim_tps`] or
         // [`World::apply_settings`]) is followed here, so the clock and the bodies (which read the rate from the settings) never disagree.
@@ -851,7 +852,7 @@ impl World {
         let start = Instant::now();
         self.clock.step();
         self.mark_phase(Phase::Clock, start);
-        if self.speed >= 1.0 {
+        if self.speed >= 1.0 || self.slow_motion == SlowMotionMode::Constant {
             self.steps_last_tick = 1;
             self.fixed_update(base);
         } else {
@@ -1126,7 +1127,8 @@ impl World {
         self.phase_timings
             .add(phase, start.elapsed().as_nanos() as u64);
         if matches!(phase, Phase::Body | Phase::Physics) {
-            self.bibite_scratch.drain_clocks(&mut self.phase_timings);
+            self.bibite_scratch
+                .drain_clocks(&mut self.phase_timings, &mut self.load_stats);
         }
     }
 
@@ -1136,8 +1138,15 @@ impl World {
         &self.phase_timings
     }
 
-    /// Resets the phase timing accumulators (bench harnesses).
+    /// How much work the ticks held since the last reset of the phase timings.
+    #[must_use]
+    pub fn load_stats(&self) -> crate::sim::LoadStats {
+        self.load_stats
+    }
+
+    /// Resets the phase timing accumulators and the load counters (bench harnesses).
     pub fn reset_phase_timings(&mut self) {
+        self.load_stats = crate::sim::LoadStats::default();
         self.phase_timings.reset();
     }
 
@@ -1145,6 +1154,30 @@ impl World {
     #[must_use]
     pub fn pellet_sleep_stats(&self) -> crate::pellet_sleep::SleepStats {
         self.bibite_scratch.pellet_sleep_stats()
+    }
+
+    /// What the resting-corpse layer of the physics bridge did (SPEC-041 etapa 5) and what the bridge walked (SPEC-059).
+    #[must_use]
+    pub fn corpse_bridge_stats(&self) -> crate::body::CorpseSleepStats {
+        self.bibite_scratch.corpse_walk_stats()
+    }
+
+    /// Tests: what the resting-corpse layer of the physics bridge did (SPEC-041 etapa 5).
+    #[cfg(test)]
+    pub(crate) fn corpse_sleep_stats(&self) -> crate::body::CorpseSleepStats {
+        self.bibite_scratch.corpse_sleep_stats()
+    }
+
+    /// Tests: lets the resting-corpse layer put corpses to sleep or not (SPEC-041 etapa 5).
+    #[cfg(test)]
+    pub(crate) fn set_corpse_sleep(&mut self, on: bool) {
+        self.bibite_scratch.set_corpse_sleep(on);
+    }
+
+    /// Tests: lets the resting-pellet layer coast pellets or not (SPEC-041 etapa 4).
+    #[cfg(test)]
+    pub(crate) fn set_pellet_coasting(&mut self, on: bool) {
+        self.bibite_scratch.set_pellet_coasting(on);
     }
 
     /// How the bibites' pass-B turns were shared out between the worker pool and the calling thread on the ticks that ran in
@@ -1227,6 +1260,12 @@ impl World {
     #[must_use]
     pub fn pool_tuner_stats(&self) -> PoolTunerStats {
         self.pool_tuner.stats()
+    }
+
+    /// Whether the next tick may not start a probe of the pool tuner (SPEC-044): the caller says it when that tick lands on a frame that is
+    /// already long. Which way a tick runs never changes what it computes, so this only moves the probe to a tick that can take it.
+    pub fn hold_pool_probes(&mut self, hold: bool) {
+        self.pool_tuner.hold_probes(hold);
     }
 
     /// The way the world's ticks run between probes of the others: inline, or on the pool at a level (inline for a world that does not measure).
@@ -1477,7 +1516,11 @@ impl World {
             }
         }
         snapshot.push_section(CHECKPOINT_SPAWNER_TAG, spawner)?;
-        if self.speed.to_bits() != 1.0_f32.to_bits() || self.slow_step_acc.to_bits() != 0 {
+        // Only the game's slow motion has a cycle to carry: the section's presence is what marks the mode (SPEC-035 D5), so a constant
+        // world keeps the bytes it had, at any speed.
+        if self.slow_motion == SlowMotionMode::Vanilla
+            && (self.speed.to_bits() != 1.0_f32.to_bits() || self.slow_step_acc.to_bits() != 0)
+        {
             let mut slow = Vec::with_capacity(12);
             cp_push_f32(&mut slow, self.speed);
             cp_push_u64(&mut slow, self.slow_step_acc.to_bits());
@@ -1593,11 +1636,14 @@ impl World {
             }
         }
         self.spawner_accumulator = snapshot.spawner_accumulator;
-        // A checkpoint without the section was taken at 1x.
+        // A checkpoint without the section was taken at 1x or in constant slow motion (the same state: the mode is left as this world has
+        // it); one with it, in the game's slow motion (SPEC-035 D5).
         let (speed, slow_step_acc) = match snapshot.extension_payload(CHECKPOINT_SLOW_MOTION_TAG) {
             Some(bytes) => {
                 let mut reader = CheckpointReader::new(bytes.as_slice());
-                (reader.f32()?, f64::from_bits(reader.u64()?))
+                let payload = (reader.f32()?, f64::from_bits(reader.u64()?));
+                self.set_slow_motion(SlowMotionMode::Vanilla);
+                payload
             }
             None => (1.0, 0.0),
         };

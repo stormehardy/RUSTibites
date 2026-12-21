@@ -41,6 +41,8 @@ pub struct Finished {
     pub world: Box<World>,
     /// The ticks that ran.
     pub ticks: u32,
+    /// The steps (`FixedUpdate`s) those ticks made: as many as the ticks, more in the game's slow motion (SPEC-035).
+    pub steps: u32,
     /// Seconds they took.
     pub spent: f64,
     /// The average cost of a tick after these ticks.
@@ -48,7 +50,7 @@ pub struct Finished {
 }
 
 /// Runs the ticks of `batch`: the loop of the frame pacing (one tick when one is owed, more while the next fits the room), the
-/// average cost of a tick kept as `0.7 old + 0.3 new`.
+/// average cost of a tick kept by [`crate::pacing::next_tick_cost`] (up fast, down slowly).
 #[must_use]
 pub fn run_batch(batch: Batch) -> Finished {
     let Batch {
@@ -60,24 +62,31 @@ pub fn run_batch(batch: Batch) -> Finished {
     } = batch;
     let mut spent = 0.0_f64;
     let mut ticks = 0_u32;
+    let mut steps = 0_u32;
+    // SPEC-046: the batch is timed for the frame log only when it is on.
+    let probe_started = super::tick_probe::enabled().then(Instant::now);
     while ticks < owed {
         if ticks >= 1 && room.is_some_and(|room| spent + tick_cost > room) {
             break;
         }
+        // A probe of the pool tuner costs up to twice a tick: only the tick the frame owes anyway may start one (SPEC-044).
+        world.hold_pool_probes(ticks >= 1);
         let started = Instant::now();
         world.tick();
         let took = model_tick_secs.unwrap_or_else(|| started.elapsed().as_secs_f64());
         ticks += 1;
+        steps += world.steps_last_tick();
         spent += took;
-        tick_cost = if tick_cost == 0.0 {
-            took
-        } else {
-            0.7 * tick_cost + 0.3 * took
-        };
+        tick_cost = crate::pacing::next_tick_cost(tick_cost, took);
+    }
+    if let Some(started) = probe_started {
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        super::tick_probe::note(&world, u64::from(ticks), nanos);
     }
     Finished {
         world,
         ticks,
+        steps,
         spent,
         tick_cost,
     }
@@ -151,6 +160,8 @@ impl Drop for TickWorker {
 }
 
 fn worker(jobs: Receiver<Batch>, outcomes: Sender<Outcome>) {
+    // SPEC-047 3a: ask the OS to keep this thread off the efficiency cores of a hybrid CPU (a tick costs twice as much there).
+    let _ = bibites_sysprobe::prefer_fast_cores();
     while let Ok(batch) = jobs.recv() {
         let outcome = catch_unwind(AssertUnwindSafe(|| run_batch(batch)));
         if outcomes.send(outcome).is_err() {

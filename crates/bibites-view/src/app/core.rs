@@ -38,6 +38,8 @@ impl App {
             paused: false,
             speed: 1.0,
             engine_fraction: 1.0,
+            slow_motion: SlowMotionMode::Constant,
+            slow_motion_cli: None,
             last_tick_secs: 0.0,
             tick_cost: 0.0,
             #[cfg(test)]
@@ -51,9 +53,15 @@ impl App {
             joined_ticks: 0,
             overlap_dispatched: None,
             overlap_hidden: 0.0,
+            overlap_stalled_run: 0,
+            overlap_started_wall: 0.0,
+            frame_pace: pacing::FramePace::default(),
+            worker_counted_at: 0.0,
             overlap_wait_secs: 0.0,
             overlap_batches: 0,
             govern_since: 0.0,
+            overlap_tick_secs: 0.0,
+            ui_before_dispatch: 0.0,
             #[cfg(test)]
             model_beside_secs: None,
             sim: None,
@@ -61,6 +69,7 @@ impl App {
             light_streak: 0,
             snapshot: None,
             sim_ticks_seen: 0,
+            sim_steps_seen: 0,
             autopan_owed: 0,
             world_wanted: false,
             sim_ticks: 0,
@@ -115,6 +124,7 @@ impl App {
             selected_zone: None,
             open_zone_editor_on_select: true,
             zone_name_edit: None,
+            spawn_tag_edit: None,
             animator: crate::animator_session::Session::default(),
             value_edit: None,
             edit_caret: crate::text_field::Caret::default(),
@@ -237,6 +247,7 @@ impl App {
             camera_speed_scale: 1.0,
             scroll_drag_start_y: 0.0,
             autosave_progress: 0.0,
+            autosave_timing: None,
             autosave_result: None,
             panel_pause: None,
             include_autosaves: false,
@@ -362,6 +373,7 @@ impl App {
                 input.cursor,
                 self.graphs_legend_open,
                 self.camera.screen.x,
+                self.camera.screen.y,
             );
         self.sync_escape_stack();
         self.sync_save_panel();
@@ -383,6 +395,9 @@ impl App {
             && self.hotkey_listening.is_none()
             && self.confirm_dialog.is_none()
             && self.value_edit.is_none()
+            && self.tag_edit.is_none()
+            && self.zone_name_edit.is_none()
+            && self.spawn_tag_edit.is_none()
             && self.bibite_editor.is_none()
             && self.expanded_brain.is_none()
             && self.scenario_saver.is_none()
@@ -405,6 +420,7 @@ impl App {
             && self.scenario_saver.is_none()
             && self.tag_edit.is_none()
             && self.zone_name_edit.is_none()
+            && self.spawn_tag_edit.is_none()
             && self.value_edit.is_none()
             && !self.species_ui.typing()
             && self.bibite_editor.is_none()
@@ -458,11 +474,13 @@ impl App {
         // The Expanded Brain View's force simulation runs with the real frame time.
         self.expanded_brain_frame(raw_input.dt);
         self.edit_zone_name(&raw_input);
+        self.edit_spawn_tag(&raw_input);
         self.edit_value(&raw_input);
         self.species_edit_typing(&raw_input);
         self.edit_species_tag(&raw_input);
         if self.tag_edit.is_none()
             && self.zone_name_edit.is_none()
+            && self.spawn_tag_edit.is_none()
             && !self.species_ui.typing()
             && self.bibite_editor.as_ref().is_none_or(|session| {
                 session.view.focus.is_none()
@@ -716,9 +734,7 @@ impl App {
                 self.inspector_tab,
                 InspectorTab::Genes | InspectorTab::Biology | InspectorTab::Brain
             )
-            && input.cursor.x
-                > self.camera.screen.x - 450.0 * (self.camera.screen.y / 1080.0).max(0.5)
-            && input.cursor.y < 460.0 * (self.camera.screen.y / 1080.0).max(0.5);
+            && inspector_wheel_zone(self.camera.screen, input.cursor);
         if input.wheel.abs() > 0.0 && over_inspector {
             let rows = match (self.inspector_tab, self.selection.as_ref()) {
                 (InspectorTab::Biology, Some(panel)) => panel.biology.len(),
@@ -1321,6 +1337,11 @@ impl App {
             {
                 self.value_edit = None;
             }
+            // The tag field keeps what was typed (it was written at each keystroke); a press
+            // elsewhere only takes the focus off it.
+            if !matches!(action, UiAction::BibiteTagEdit(_)) {
+                self.spawn_tag_edit = None;
+            }
             match *action {
                 UiAction::TogglePause => {
                     self.paused = !self.paused;
@@ -1477,6 +1498,19 @@ impl App {
                 UiAction::BibiteReset(index, field) => {
                     if let Some(row) = self.world.bibite_spawns.get_mut(usize::from(index)) {
                         crate::bibite_editor::reset_value(row, field);
+                    }
+                }
+                UiAction::BibiteTagEdit(index) => {
+                    if self.spawn_tag_edit != Some(index)
+                        && self
+                            .world
+                            .bibite_spawns
+                            .get(usize::from(index))
+                            .is_some_and(|row| row.tagging == Tagging::CustomTagging)
+                    {
+                        self.spawn_tag_edit = Some(index);
+                        // A new field: its caret starts at the end of its text.
+                        self.edit_caret_owner = 0;
                     }
                 }
                 // `DefaultBibitesPanel.ItemClicked`: one item is open at a time; a click selects its item, and the open one is never closed by a click
@@ -1977,11 +2011,10 @@ impl App {
             }
             ControlCommand::OpenFolder => {
                 let path = self.storage.scenarios_dir();
-                #[cfg(not(test))]
-                {
-                    open_folder_in_os(&path);
-                }
-                self.last_action = format!("opened {}", path.display());
+                self.last_action = match open_folder_in_os(&path) {
+                    Ok(folder) => format!("opened {}", folder.display()),
+                    Err(message) => message,
+                };
             }
             ControlCommand::ScrollList => {
                 self.list_scroll = self.list_scroll.wrapping_add(1);
@@ -2274,32 +2307,60 @@ impl App {
     }
 }
 
-/// Platform file-manager launcher for opening a folder in the OS UI (SPEC-027).
-#[must_use]
-pub(crate) fn open_folder_program(os: &str) -> &'static str {
-    match os {
-        "windows" => "explorer",
-        "macos" => "open",
-        _ => "xdg-open",
+/// The folder `path` as the file manager is given it (SPEC-043 D3): an existing folder, made absolute (`explorer` opens a relative path against its
+/// own working folder, not the game's), without the `\\?\` prefix that `canonicalize` puts on Windows paths and `explorer` does not take.
+pub(crate) fn folder_for_file_manager(
+    path: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    if !path.is_dir() {
+        return Err(format!("Folder not found: {}", path.display()));
     }
+    let absolute = std::path::absolute(path)
+        .map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
+    let text = absolute.to_string_lossy();
+    Ok(match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => std::path::PathBuf::from(rest),
+        _ => absolute.clone(),
+    })
 }
 
-/// Spawns the OS file manager on `path` without blocking.
-#[cfg_attr(test, allow(dead_code))]
-pub(crate) fn open_folder_in_os(path: &std::path::Path) {
-    let program = open_folder_program(std::env::consts::OS);
-    let _ = std::process::Command::new(program).arg(path).spawn();
+/// Opens a folder in the platform file manager (`LoadGamePanel.OpenSaveFolder` and its kin), through the one launcher of `bibites-io` (SPEC-043 D1).
+/// Returns the folder opened, or the message to show when it could not be (D2: never swallowed). Tests never start a program.
+pub(crate) fn open_folder_in_os(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let folder = folder_for_file_manager(path)?;
+    #[cfg(not(test))]
+    bibites_io::storage::open_in_file_manager(&folder)
+        .map_err(|error| format!("Cannot open {}: {error}", folder.display()))?;
+    Ok(folder)
+}
+
+/// Whether `cursor` (window px) is over the inspector's 450 x 460 panel, which hangs from the top right corner of the canvas at the UI's own scale
+/// (`UiFrame::scaler`: the height / width ratio and the UI scale of the settings; SPEC-039 had it at `screen.y / 1080` only).
+#[must_use]
+pub(crate) fn inspector_wheel_zone(screen: Vec2, cursor: Vec2) -> bool {
+    let scale = crate::ui::UiFrame::scaler(screen.x, screen.y);
+    cursor.x > screen.x - 450.0 * scale && cursor.y < 460.0 * scale
 }
 
 #[cfg(test)]
 mod open_folder_tests {
-    use super::open_folder_program;
+    use super::{folder_for_file_manager, open_folder_in_os};
 
+    /// SPEC-043 T2, T4: a missing folder is a message; an existing one is absolute and has no `\\?\` prefix.
     #[test]
-    fn open_folder_program_selects_platform_launcher() {
-        assert_eq!(open_folder_program("windows"), "explorer");
-        assert_eq!(open_folder_program("macos"), "open");
-        assert_eq!(open_folder_program("linux"), "xdg-open");
-        assert_eq!(open_folder_program("freebsd"), "xdg-open");
+    fn the_file_manager_gets_an_absolute_existing_folder_or_a_message() {
+        let missing = std::path::Path::new("no-such-folder-spec-043");
+        let message = open_folder_in_os(missing).expect_err("a missing folder is not opened");
+        assert!(message.contains("Folder not found"), "{message}");
+        let here = folder_for_file_manager(std::path::Path::new(".")).expect("the working folder");
+        assert!(here.is_absolute(), "{}", here.display());
+        let canonical = std::fs::canonicalize(".").expect("canonical");
+        let given = folder_for_file_manager(&canonical).expect("the canonical folder");
+        assert!(
+            !given.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            given.display()
+        );
+        assert!(given.is_dir());
     }
 }

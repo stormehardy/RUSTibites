@@ -52,7 +52,7 @@
 //! not allocate once warm.
 
 use crate::math::{Vec2, clamp};
-use crate::sim::{Stage, StageClock};
+use crate::sim::{LoadStats, Stage, StageClock};
 use rayon::prelude::*;
 use std::time::Instant;
 
@@ -1526,6 +1526,8 @@ pub struct PhysicsScratch {
     sensor_entries: Vec<SensorEntry>,
     sensor_candidates: Vec<u32>,
     sensor_pair_keys: Vec<(u32, u32)>,
+    /// The step's pairs as sorted `(min, max)` body keys, reused every time instead of a fresh `HashSet` (SPEC-041 etapa 3).
+    sensor_existing_keys: Vec<(u32, u32)>,
     /// Set by the dense broadphase when the per-body pair cap dropped pairs.
     dense_cap_hit: bool,
     /// Sorted/deduped `(entry_a << 32 | entry_b)` candidate keys.
@@ -1542,8 +1544,20 @@ pub struct PhysicsScratch {
     /// Which bodies a candidate pair names (only theirs need collider poses).
     pair_bodies: Vec<bool>,
     body_order: Vec<u32>,
-    /// The boxes' minimum x by body index (the serial x order's sort keys).
+    /// Which boxes were valid when `body_order` was made: the order holds those only, so a box that became valid since (a body
+    /// back in the step, SPEC-041 etapa 5) means sorting from scratch.
+    order_valid: Vec<bool>,
+    /// The tag of every body that took part when `body_order` was made, by body index (0 for those that did not): the carried order
+    /// finds its bodies again by tag when bodies enter or leave the step (SPEC-049).
+    order_tags: Vec<u64>,
+    /// The boxes' minimum x by body index (the x order's sort keys).
     order_keys: Vec<f32>,
+    /// The carried order's scratch: the bodies of the step by tag (open addressing), the ones already found, the survivors in
+    /// carried order and the entrants.
+    order_table: Vec<u32>,
+    order_placed: Vec<bool>,
+    order_next: Vec<u32>,
+    order_new: Vec<u32>,
     /// `(minimum x in total order << 32) | body index` for the bodies that take part: the pooled x order sorts these.
     sort_keys: Vec<u64>,
     /// The boxes of `entries` by field, for the sweep.
@@ -1559,6 +1573,10 @@ pub struct PhysicsScratch {
     solver: Vec<SolverBody>,
     /// Reusable global->local body index map for `fine_steps` (`u32::MAX` for bodies not held by any contact/weld/grab).
     island_place: Vec<u32>,
+    /// The arrays of the soft step, kept between ticks (see [`solver::SoftStepBuffers`]).
+    soft_step: solver::SoftStepBuffers,
+    /// The narrowphase chunks' outputs, kept between ticks.
+    narrow_chunks: Vec<NarrowOutput>,
     constraints: Vec<ContactConstraint>,
     /// The impulses of the last step's contacts, by contact (warm starting), and the buffer the next list is built in.
     carried: Vec<CarriedImpulse>,
@@ -1592,6 +1610,8 @@ pub struct PhysicsScratch {
     pub min_island_constraints: usize,
     /// Wall time of the step's stages (observational only; the world drains it into its phase timings).
     pub clock: StageClock,
+    /// Island sizes of the step's solver (observational only; drained with the clock).
+    pub load: LoadStats,
 }
 
 impl PhysicsScratch {
@@ -1617,6 +1637,7 @@ impl PhysicsScratch {
             sensor_entries: Vec::new(),
             sensor_candidates: Vec::new(),
             sensor_pair_keys: Vec::new(),
+            sensor_existing_keys: Vec::new(),
             dense_cap_hit: false,
             pair_keys: Vec::new(),
             body_boxes: Vec::new(),
@@ -1627,7 +1648,13 @@ impl PhysicsScratch {
             collider_poses: Vec::new(),
             pair_bodies: Vec::new(),
             body_order: Vec::new(),
+            order_valid: Vec::new(),
             order_keys: Vec::new(),
+            order_tags: Vec::new(),
+            order_table: Vec::new(),
+            order_placed: Vec::new(),
+            order_next: Vec::new(),
+            order_new: Vec::new(),
             sort_keys: Vec::new(),
             sweep_columns: SweepColumns::default(),
             known_boxes: 0,
@@ -1636,6 +1663,8 @@ impl PhysicsScratch {
             skip_write_back: 0,
             solver: Vec::with_capacity(bodies),
             island_place: Vec::new(),
+            soft_step: solver::SoftStepBuffers::default(),
+            narrow_chunks: Vec::new(),
             constraints: Vec::with_capacity(pairs),
             carried: Vec::new(),
             carried_next: Vec::new(),
@@ -1650,6 +1679,7 @@ impl PhysicsScratch {
             min_island_bodies: 0,
             min_island_constraints: 0,
             clock: StageClock::default(),
+            load: LoadStats::default(),
             welds_in: Vec::new(),
             joint_carried: Vec::new(),
             broken_welds: Vec::new(),
@@ -1858,37 +1888,7 @@ pub fn step(
     let sort_workers =
         |items: usize, from: usize| crate::sim::ParallelGates::workers_for(items, from, pool);
     let max_angular = config.max_rotation_speed.to_radians();
-    let mirror = |body: &PhysicsBody, solved: &mut SolverBody| {
-        let dynamic = body.active && !body.is_static;
-        let com = if dynamic {
-            centre_of_mass(body)
-        } else {
-            Vec2::ZERO
-        };
-        let pos = if com == Vec2::ZERO {
-            body.pos
-        } else {
-            body.pos + com.rotate(body.rot)
-        };
-        *solved = SolverBody {
-            pos,
-            rot: body.rot,
-            vel: body.vel,
-            ang_vel: body.ang_vel,
-            inv_mass: if dynamic { body.inv_mass } else { 0.0 },
-            inv_inertia: if dynamic { body.inv_inertia } else { 0.0 },
-            linear_damping: body.linear_damping,
-            angular_damping: body.angular_damping,
-            force: if dynamic { body.force } else { Vec2::ZERO },
-            torque: if dynamic { body.torque } else { 0.0 },
-            com,
-            pos0: pos,
-            rot0: body.rot,
-            rot_tick: body.rot,
-            touched: false,
-            is_static: !dynamic,
-        };
-    };
+    let mirror = mirror_body;
     let known_solver = known_solver.min(bodies.len()).min(scratch.solver.len());
     #[cfg(test)]
     for (index, body) in bodies[..known_solver].iter().enumerate() {
@@ -2071,7 +2071,7 @@ pub fn step(
     // 4. Narrowphase: contacts and trigger overlaps. Dense contact piles run
     // independent pair chunks in parallel; chunks are merged back in pair order
     // so contacts/constraints/triggers are bit-identical to the serial loop.
-    let narrow = {
+    {
         let pairs = &scratch.pairs;
         let solver = &scratch.solver;
         let collider_aabbs = &scratch.collider_aabbs;
@@ -2084,11 +2084,18 @@ pub fn step(
         if chunk_count > 1 {
             let bodies_shared: &[PhysicsBody] = bodies;
             let chunk_size = pairs.len().div_ceil(chunk_count);
-            // An indexed parallel iterator collects in pair order, whichever worker finished first.
-            let chunks: Vec<NarrowOutput> = pairs
+            let runs = pairs.len().div_ceil(chunk_size);
+            // Each chunk's output is kept between ticks (SPEC-037, stage 3; `narrow_phase_into` clears it first), and the chunks are merged in pair
+            // order straight into the step's lists, whichever worker finished first.
+            let outputs = &mut scratch.narrow_chunks;
+            if outputs.len() < runs {
+                outputs.resize_with(runs, NarrowOutput::default);
+            }
+            pairs
                 .par_chunks(chunk_size)
-                .map(|chunk| {
-                    narrow_phase(
+                .zip(outputs[..runs].par_iter_mut())
+                .for_each(|(chunk, output)| {
+                    narrow_phase_into(
                         chunk,
                         bodies_shared,
                         solver,
@@ -2096,30 +2103,35 @@ pub fn step(
                         collider_poses,
                         config,
                         dt,
+                        false,
+                        output,
                     )
-                })
-                .collect();
-            let mut merged = NarrowOutput {
-                contacts: Vec::with_capacity(chunks.iter().map(|c| c.contacts.len()).sum()),
-                constraints: Vec::with_capacity(chunks.iter().map(|c| c.constraints.len()).sum()),
-                triggers: Vec::with_capacity(chunks.iter().map(|c| c.triggers.len()).sum()),
-            };
-            for chunk in chunks {
-                let base = merged.contacts.len() as u32;
-                merged.contacts.extend(chunk.contacts);
-                merged
+                });
+            scratch.contacts.clear();
+            scratch.constraints.clear();
+            scratch.triggers.clear();
+            for chunk in &scratch.narrow_chunks[..runs] {
+                let base = scratch.contacts.len() as u32;
+                scratch.contacts.extend_from_slice(&chunk.contacts);
+                scratch
                     .constraints
-                    .extend(chunk.constraints.into_iter().map(|mut c| {
-                        if c.event != u32::MAX {
-                            c.event += base;
+                    .extend(chunk.constraints.iter().map(|&constraint| {
+                        let mut constraint = constraint;
+                        if constraint.event != u32::MAX {
+                            constraint.event += base;
                         }
-                        c
+                        constraint
                     }));
-                merged.triggers.extend(chunk.triggers);
+                scratch.triggers.extend_from_slice(&chunk.triggers);
             }
-            merged
         } else {
-            narrow_phase(
+            // One chunk: the step's own lists are its output (`narrow_phase_into` clears them first).
+            let mut output = NarrowOutput {
+                contacts: std::mem::take(&mut scratch.contacts),
+                constraints: std::mem::take(&mut scratch.constraints),
+                triggers: std::mem::take(&mut scratch.triggers),
+            };
+            narrow_phase_into(
                 pairs,
                 bodies,
                 solver,
@@ -2127,15 +2139,14 @@ pub fn step(
                 collider_poses,
                 config,
                 dt,
-            )
+                false,
+                &mut output,
+            );
+            scratch.contacts = output.contacts;
+            scratch.constraints = output.constraints;
+            scratch.triggers = output.triggers;
         }
-    };
-    scratch.contacts.clear();
-    scratch.contacts.extend(narrow.contacts);
-    scratch.constraints.clear();
-    scratch.constraints.extend(narrow.constraints);
-    scratch.triggers.clear();
-    scratch.triggers.extend(narrow.triggers);
+    }
     if scratch.dense_cap_hit {
         append_sensor_triggers(bodies, scratch, config);
     }
@@ -2432,6 +2443,76 @@ pub fn step(
         }
     }
     scratch.clock.lap(Stage::PhysWriteBack, &mut lap);
+}
+
+/// The solver's copy of a body at the start of a step (the centre of mass found from the colliders).
+#[inline]
+fn mirror_body(body: &PhysicsBody, solved: &mut SolverBody) {
+    let dynamic = body.active && !body.is_static;
+    let com = if dynamic {
+        centre_of_mass(body)
+    } else {
+        Vec2::ZERO
+    };
+    let pos = if com == Vec2::ZERO {
+        body.pos
+    } else {
+        body.pos + com.rotate(body.rot)
+    };
+    *solved = SolverBody {
+        pos,
+        rot: body.rot,
+        vel: body.vel,
+        ang_vel: body.ang_vel,
+        inv_mass: if dynamic { body.inv_mass } else { 0.0 },
+        inv_inertia: if dynamic { body.inv_inertia } else { 0.0 },
+        linear_damping: body.linear_damping,
+        angular_damping: body.angular_damping,
+        force: if dynamic { body.force } else { Vec2::ZERO },
+        torque: if dynamic { body.torque } else { 0.0 },
+        com,
+        pos0: pos,
+        rot0: body.rot,
+        rot_tick: body.rot,
+        touched: false,
+        is_static: !dynamic,
+    };
+}
+
+/// What [`step`] does to a body that no pair, weld or grab holds (it moves in closed form, see `integrate_free`), for a body that is left
+/// out of the step: the same mirror, the same motion and the same write-back, so the body ends bit for bit where the step would have left it.
+/// The resting-pellet layer coasts with it the pellets that nothing touches while their speed dies away (`pellet_sleep`).
+pub fn coast_free(body: &mut PhysicsBody, config: &PhysicsConfig, dt: f32) {
+    let mut solved = SolverBody::default();
+    mirror_body(body, &mut solved);
+    integrate_free(
+        &mut solved,
+        config,
+        dt,
+        config.max_rotation_speed.to_radians(),
+    );
+    if solved.com != Vec2::ZERO {
+        solved.pos -= solved.com.rotate(solved.rot);
+    }
+    if !body.active || body.is_static {
+        return;
+    }
+    body.pos = solved.pos;
+    body.rot = solved.rot;
+    body.vel = solved.vel;
+    body.ang_vel = solved.ang_vel;
+}
+
+/// What [`step`] does to the solver copy of a body that no pair, weld or grab holds (the closed form of `integrate_free`, with the step's
+/// own limits): the resting-corpse layer asks it whether a corpse is a fixed point of the step (SPEC-041 etapa 5).
+pub(crate) fn free_motion(mut solved: SolverBody, config: &PhysicsConfig, dt: f32) -> SolverBody {
+    integrate_free(
+        &mut solved,
+        config,
+        dt,
+        config.max_rotation_speed.to_radians(),
+    );
+    solved
 }
 
 /// The search for the pairs a mouth may grab runs on the pool from this many times `min_broadphase` candidate pairs (4,096 with the default
